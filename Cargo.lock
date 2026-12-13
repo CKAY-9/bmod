@@ -460,6 +460,7 @@ dependencies = [
  "gltf",
  "image",
  "parry3d",
+ "serde_json",
  "sha2",
  "texpresso",
  "tobj",

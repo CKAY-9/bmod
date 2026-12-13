@@ -69,3 +69,101 @@ fn hand_frames_match_player_models() {
         assert!(p.dot(arms) > 0.95, "{player}: {p} vs arms {arms}");
     }
 }
+
+#[test]
+#[ignore]
+fn print_arm_rest_pose() {
+    let fs = fs();
+    for model in ["models/weapons/c_arms_citizen.mdl", "models/weapons/c_crowbar.mdl", "models/weapons/c_stunstick.mdl", "models/weapons/c_pistol.mdl", "models/weapons/c_physcannon.mdl", "models/weapons/c_arms_animations.mdl"] {
+    let Some(bytes) = fs.read(model).unwrap() else { println!("{model}: missing"); continue };
+    let mdl = Mdl::parse(&bytes).unwrap();
+    println!("{model}: {} bones, version {}", mdl.bones.len(), mdl.version);
+    let skel = mdl.skeleton();
+    for name in ["ValveBiped.Bip01_Spine4", "ValveBiped.Bip01_R_UpperArm", "ValveBiped.Bip01_R_Forearm", "ValveBiped.Bip01_R_Hand", "ValveBiped.Bip01_L_Hand"] {
+        let Some(i) = skel.find(name) else { continue };
+        let b = &skel.bones[i];
+        println!("  {name}: {} parent {:?}", b.bind.translation, b.parent.map(|p| &skel.bones[p].name));
+    }
+    }
+}
+
+#[test]
+#[ignore]
+fn print_viewmodel_animations() {
+    let fs = fs();
+    for model in ["models/weapons/c_crowbar.mdl", "models/weapons/c_arms_animations.mdl", "models/weapons/c_stunstick.mdl"] {
+        let mdl = Mdl::parse(&fs.require(model).unwrap()).unwrap();
+        let seqs: Vec<String> = mdl.sequences.iter().map(|s| format!("{} ({}) -> {}", s.name, s.activity, mdl.animations[s.animation].name)).collect();
+        println!("{model}: {seqs:#?}");
+        let anim = &mdl.animations[mdl.sequences[0].animation];
+        let pose = mdl.posed(&mdl.first_frame(anim).unwrap());
+        for name in ["ValveBiped.Bip01_R_Hand", "ValveBiped.Bip01_L_Hand"] {
+            let i = mdl.bones.iter().position(|b| b.name == name).unwrap();
+            println!("  {name} in '{}': {}", anim.name, pose[i].translation);
+        }
+        let rest = mdl.reference_pose().unwrap();
+        let skel = mdl.skeleton();
+        let worst = rest.iter().zip(&skel.bones).map(|(r, b)| (r.translation - b.bind.translation).length()).fold(0.0f32, f32::max);
+        println!("  rest pose vs poseToBone: worst {worst}");
+    }
+}
+
+#[test]
+#[ignore]
+fn exported_rig_reimports() {
+    use bmod_core::import::load_scene;
+    use bmod_core::rig::{RigOptions, export_rig};
+    let dir = std::env::temp_dir().join(format!("bmod-rig-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("rig.glb");
+    let opts = RigOptions::default();
+    let summary = export_rig(&ToolPaths::default(), &opts, &out, &|l| println!("{l}")).unwrap();
+    assert!(summary.bones == 43 && summary.triangles > 1000 && summary.textures > 0, "{summary:?}");
+
+    // The arms are a reference mesh, so on their own there is nothing to convert…
+    let err = load_scene(&out, 30.0, &|_| {}).unwrap_err().to_string();
+    assert!(err.contains("no triangles"), "{err}");
+
+    // …but the skeleton comes back with Valve's names, in the pose it was written in.
+    let fs = fs();
+    let arms = Mdl::parse(&fs.require("models/weapons/c_arms_citizen.mdl").unwrap()).unwrap();
+    let (pose_model, pose_seq) = bmod_core::rig::DEFAULT_POSE;
+    let source = Mdl::parse(&fs.require(&format!("models/weapons/{pose_model}.mdl")).unwrap()).unwrap();
+    let seq = source.sequences.iter().find(|s| s.name == pose_seq).unwrap();
+    let source_pose = source.posed(&source.first_frame(&source.animations[seq.animation]).unwrap());
+
+    let doc = gltf::Gltf::open(&out).unwrap();
+    let names: Vec<&str> = doc.nodes().filter_map(|n| n.name()).collect();
+    assert!(names.contains(&"viewmodel_camera") && names.contains(&"bmod_ref_arms"));
+    // Re-import with a stand-in weapon so load_scene has something to keep.
+    let skel = {
+        let (doc, buffers, images) = gltf::import(&out).unwrap();
+        let mut json = doc.into_json();
+        // Rename the reference mesh's node so it is imported.
+        for node in &mut json.nodes {
+            if node.name.as_deref() == Some("bmod_ref_arms") {
+                node.name = Some("arms".into());
+            }
+        }
+        let _ = (buffers, images);
+        let path = dir.join("rig_named.gltf");
+        let bin_path = dir.join("rig_named.bin");
+        let bin = std::fs::read(&out).unwrap();
+        // Copy the GLB's binary chunk next to a .gltf that points at it.
+        let json_len = u32::from_le_bytes(bin[12..16].try_into().unwrap()) as usize;
+        let bin_start = 20 + json_len + 8;
+        std::fs::write(&bin_path, &bin[bin_start..]).unwrap();
+        json.buffers[0].uri = Some("rig_named.bin".into());
+        std::fs::write(&path, json.to_string_pretty().unwrap()).unwrap();
+        let scene = load_scene(&path, 30.0, &|l| println!("{l}")).unwrap();
+        assert_eq!(scene.mesh.triangles.len(), summary.triangles);
+        scene.skeleton.unwrap()
+    };
+    assert_eq!(skel.bones.len(), arms.bones.len());
+    let hand = skel.find("ValveBiped.Bip01_R_Hand").unwrap();
+    let expected = source_pose[source.bones.iter().position(|b| b.name == "ValveBiped.Bip01_R_Hand").unwrap()];
+    let got = skel.bones[hand].bind.translation * 39.37;
+    println!("right hand {got} vs {pose_seq} {}", expected.translation);
+    assert!(got.abs_diff_eq(expected.translation, 1e-2));
+    std::fs::remove_dir_all(dir).ok();
+}

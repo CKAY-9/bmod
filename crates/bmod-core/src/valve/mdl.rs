@@ -1,8 +1,8 @@
 //! Compiled model headers (`.mdl`, versions 44 to 49): bones, textures and
 //! the body part / model / mesh layout that the VVD and VTX files fill in.
 
-use anyhow::{Result, bail};
-use glam::{Affine3A, Quat, Vec3};
+use anyhow::{Context, Result, bail};
+use glam::{Affine3A, EulerRot, Quat, Vec3};
 
 use super::Bytes;
 use crate::skeleton::{Bone, Skeleton};
@@ -12,6 +12,16 @@ const TEXTURE_SIZE: usize = 64;
 const BODYPART_SIZE: usize = 16;
 const MODEL_SIZE: usize = 148;
 const MESH_SIZE: usize = 116;
+const ANIMDESC_SIZE: usize = 100;
+const SEQDESC_SIZE: usize = 212;
+
+// mstudioanim_t flags
+const ANIM_RAWPOS: u8 = 0x01;
+const ANIM_RAWROT: u8 = 0x02;
+const ANIM_ANIMPOS: u8 = 0x04;
+const ANIM_ANIMROT: u8 = 0x08;
+const ANIM_DELTA: u8 = 0x10;
+const ANIM_RAWROT2: u8 = 0x20;
 /// Size of one vertex in a VVD file; models store their first vertex as a byte offset.
 pub const VVD_VERTEX_SIZE: usize = 48;
 
@@ -22,6 +32,28 @@ pub struct MdlBone {
     /// Relative to the parent bone.
     pub pos: Vec3,
     pub quat: Quat,
+    /// The rotation as Euler angles; animations store rotations relative to it.
+    pub rot: Vec3,
+    pub pos_scale: Vec3,
+    pub rot_scale: Vec3,
+}
+
+/// An animation stored in the model (`mstudioanimdesc_t`), not yet decoded.
+#[derive(Clone, Debug)]
+pub struct MdlAnimation {
+    pub name: String,
+    pub frames: usize,
+    /// Offset of this animation's description in the file.
+    desc: usize,
+}
+
+/// A sequence and the activity it plays for, such as `ACT_VM_IDLE`.
+#[derive(Clone, Debug)]
+pub struct MdlSequence {
+    pub name: String,
+    pub activity: String,
+    /// Index into [`Mdl::animations`] of its first animation.
+    pub animation: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +92,9 @@ pub struct Mdl {
     /// Default skin: texture index for each skin reference.
     pub skin: Vec<usize>,
     pub body_parts: Vec<BodyPart>,
+    pub animations: Vec<MdlAnimation>,
+    pub sequences: Vec<MdlSequence>,
+    bytes: Vec<u8>,
 }
 
 impl Mdl {
@@ -85,6 +120,9 @@ impl Mdl {
                     parent: (parent >= 0 && (parent as usize) < i).then_some(parent as usize),
                     pos: b.vec3(at + 32)?,
                     quat: Quat::from_xyzw(b.f32(at + 44)?, b.f32(at + 48)?, b.f32(at + 52)?, b.f32(at + 56)?).normalize(),
+                    rot: b.vec3(at + 60)?,
+                    pos_scale: b.vec3(at + 72)?,
+                    rot_scale: b.vec3(at + 84)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -142,7 +180,128 @@ impl Mdl {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Self { version, checksum, bones, textures, cd_textures, skin, body_parts })
+        let anim_count = b.count(180, ANIMDESC_SIZE)?;
+        let anim_index = b.rel(0, 184)?;
+        let animations = (0..anim_count)
+            .map(|i| {
+                let desc = anim_index + i * ANIMDESC_SIZE;
+                Ok(MdlAnimation { name: b.cstr(b.rel(desc, desc + 4)?)?.to_string(), frames: b.index(desc + 16)?, desc })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let seq_count = b.count(188, SEQDESC_SIZE)?;
+        let seq_index = b.rel(0, 192)?;
+        let sequences = (0..seq_count)
+            .map(|i| {
+                let at = seq_index + i * SEQDESC_SIZE;
+                // The first entry of the blend table (animindexindex, relative) is its animation.
+                let blend = b.rel(at, at + 60)?;
+                Ok(MdlSequence {
+                    name: b.cstr(b.rel(at, at + 4)?)?.to_string(),
+                    activity: b.cstr(b.rel(at, at + 8)?)?.to_string(),
+                    animation: b.u16(blend)? as usize,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(Self { version, checksum, bones, textures, cd_textures, skin, body_parts, animations, sequences, bytes: bytes.to_vec() })
+    }
+
+    /// Each bone's transform relative to its parent in the first frame of an
+    /// animation. Bones the animation doesn't move keep their rest transform.
+    pub fn first_frame(&self, animation: &MdlAnimation) -> Result<Vec<Affine3A>> {
+        let b = Bytes(&self.bytes);
+        let desc = animation.desc;
+        if b.i32(desc + 52)? != 0 {
+            bail!("animation '{}' is stored in a separate .ani file", animation.name);
+        }
+        // Long animations are split into sections; frame 0 is in the first.
+        let anim = if b.i32(desc + 84)? != 0 {
+            let section = b.rel(desc, desc + 80)?;
+            b.rel(desc, section + 4)?
+        } else {
+            b.rel(desc, desc + 56)?
+        };
+        let mut pose: Vec<(Vec3, Quat)> = self.bones.iter().map(|bone| (bone.pos, bone.quat)).collect();
+        let mut at = anim;
+        for _ in 0..self.bones.len() {
+            let bone_index = b.u8(at)? as usize;
+            let flags = b.u8(at + 1)?;
+            let next = b.u16(at + 2)? as i16;
+            let bone = self.bones.get(bone_index).context("animation names a missing bone")?;
+            let delta = flags & ANIM_DELTA != 0;
+            let mut data = at + 4;
+            let rotation = if flags & ANIM_RAWROT != 0 {
+                data += 6;
+                quaternion48(b.array(at + 4)?)
+            } else if flags & ANIM_RAWROT2 != 0 {
+                data += 8;
+                quaternion64(u64::from_le_bytes(b.array(at + 4)?))
+            } else if flags & ANIM_ANIMROT != 0 {
+                let ptr = data;
+                data += 6;
+                let mut angles = [0.0f32; 3];
+                for (j, angle) in angles.iter_mut().enumerate() {
+                    *angle = first_value(b, ptr, j)? * bone.rot_scale[j] + if delta { 0.0 } else { bone.rot[j] };
+                }
+                Quat::from_euler(EulerRot::ZYX, angles[2], angles[1], angles[0])
+            } else if delta {
+                Quat::IDENTITY
+            } else {
+                bone.quat
+            };
+            let position = if flags & ANIM_RAWPOS != 0 {
+                let h: [u8; 6] = b.array(data)?;
+                Vec3::from_array(std::array::from_fn(|j| f16_to_f32(u16::from_le_bytes([h[j * 2], h[j * 2 + 1]]))))
+            } else if flags & ANIM_ANIMPOS != 0 {
+                let mut p = [0.0f32; 3];
+                for (j, v) in p.iter_mut().enumerate() {
+                    *v = first_value(b, data, j)? * bone.pos_scale[j] + if delta { 0.0 } else { bone.pos[j] };
+                }
+                Vec3::from_array(p)
+            } else if delta {
+                Vec3::ZERO
+            } else {
+                bone.pos
+            };
+            pose[bone_index] = (position, rotation.normalize());
+            if next == 0 {
+                break;
+            }
+            at = (at as i64 + next as i64) as usize;
+        }
+        Ok(pose.into_iter().map(|(p, q)| Affine3A::from_rotation_translation(q, p)).collect())
+    }
+
+    /// The skeleton posed by parent-relative `locals` (as from [`Mdl::first_frame`]).
+    pub fn posed(&self, locals: &[Affine3A]) -> Vec<Affine3A> {
+        let mut worlds: Vec<Affine3A> = Vec::with_capacity(locals.len());
+        for (bone, &local) in self.bones.iter().zip(locals) {
+            worlds.push(match bone.parent {
+                Some(p) => worlds[p] * local,
+                None => local,
+            });
+        }
+        worlds
+    }
+
+    /// Rest pose as bone-to-world transforms, from each bone's `poseToBone`
+    /// matrix: the pose the mesh's vertices are in.
+    pub fn reference_pose(&self) -> Result<Vec<Affine3A>> {
+        let b = Bytes(&self.bytes);
+        let bone_index = b.rel(0, 160)?;
+        (0..self.bones.len())
+            .map(|i| {
+                let at = bone_index + i * BONE_SIZE + 96;
+                let m = |r: usize, c: usize| b.f32(at + (r * 4 + c) * 4);
+                let matrix = glam::Mat3::from_cols(
+                    Vec3::new(m(0, 0)?, m(1, 0)?, m(2, 0)?),
+                    Vec3::new(m(0, 1)?, m(1, 1)?, m(2, 1)?),
+                    Vec3::new(m(0, 2)?, m(1, 2)?, m(2, 2)?),
+                );
+                let pose_to_bone = Affine3A::from_mat3_translation(matrix, Vec3::new(m(0, 3)?, m(1, 3)?, m(2, 3)?));
+                Ok(crate::skeleton::rigid(pose_to_bone.inverse()))
+            })
+            .collect()
     }
 
     /// The bones as a [`Skeleton`] in their rest pose.
@@ -159,9 +318,76 @@ impl Mdl {
         Skeleton { bones }
     }
 
+    pub fn animation(&self, name: &str) -> Option<&MdlAnimation> {
+        self.animations.iter().find(|a| a.name.eq_ignore_ascii_case(name))
+    }
+
     /// Material name of a mesh in the default skin, as listed in [`Mdl::textures`].
     pub fn material(&self, mesh: &MdlMesh) -> Option<&str> {
         let texture = *self.skin.get(mesh.material).unwrap_or(&mesh.material);
         self.textures.get(texture).map(String::as_str)
+    }
+}
+
+/// Value of channel `j` at frame 0 from an `mstudioanim_valueptr_t` at `ptr`
+/// (three offsets, relative to `ptr`, to run-length encoded values; 0 = all zero).
+fn first_value(b: Bytes, ptr: usize, j: usize) -> Result<f32> {
+    let offset = b.u16(ptr + j * 2)? as i16;
+    if offset == 0 {
+        return Ok(0.0);
+    }
+    // Each run starts with {valid: u8, total: u8}, followed by `valid` values.
+    // Frame 0 is the first value of the first run.
+    let run = (ptr as i64 + offset as i64) as usize;
+    let valid = b.u8(run)?;
+    if valid == 0 {
+        bail!("empty animation value run");
+    }
+    Ok(b.u16(run + 2)? as i16 as f32)
+}
+
+fn quaternion48(b: [u8; 6]) -> Quat {
+    let x = (u16::from_le_bytes([b[0], b[1]]) as f32 - 32768.0) / 32768.0;
+    let y = (u16::from_le_bytes([b[2], b[3]]) as f32 - 32768.0) / 32768.0;
+    let zw = u16::from_le_bytes([b[4], b[5]]);
+    let z = ((zw & 0x7FFF) as f32 - 16384.0) / 16384.0;
+    let w = (1.0 - x * x - y * y - z * z).max(0.0).sqrt();
+    Quat::from_xyzw(x, y, z, if zw & 0x8000 != 0 { -w } else { w })
+}
+
+fn quaternion64(v: u64) -> Quat {
+    let c = |shift: u32| ((v >> shift) & 0x1F_FFFF) as f64;
+    let x = ((c(0) - 1_048_576.0) / 1_048_576.5) as f32;
+    let y = ((c(21) - 1_048_576.0) / 1_048_576.5) as f32;
+    let z = ((c(42) - 1_048_576.0) / 1_048_576.5) as f32;
+    let w = (1.0 - x * x - y * y - z * z).max(0.0).sqrt();
+    Quat::from_xyzw(x, y, z, if v >> 63 != 0 { -w } else { w })
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let frac = (h & 0x3FF) as f32;
+    sign * match exp {
+        0 => frac * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_values() {
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0xC000), -2.0);
+        assert_eq!(f16_to_f32(0x3555), 0.333_251_95);
+        // Identity: x = y = z = 0 (biased), w positive.
+        let q = quaternion48([0x00, 0x80, 0x00, 0x80, 0x00, 0x40]);
+        assert!(q.abs_diff_eq(Quat::IDENTITY, 1e-6));
+        let q = quaternion64(1_048_576 | (1_048_576 << 21) | (1_048_576 << 42));
+        assert!(q.abs_diff_eq(Quat::IDENTITY, 1e-6));
     }
 }
