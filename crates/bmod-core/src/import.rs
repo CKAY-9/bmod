@@ -7,67 +7,255 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Affine3A, Mat3, Mat4, Quat, Vec3, Vec3A, Vec4};
 
 use crate::Logger;
-use crate::mesh::{Mesh, Vertex, smooth_normals, triangulate_polygon};
+use crate::mesh::{Links, MAX_LINKS, Mesh, Vertex, smooth_normals, triangulate_polygon};
+use crate::skeleton::{Animation, Bone, Skeleton, has_scale, rigid};
 
 fn y_up_to_source(v: Vec3) -> [f32; 3] {
     [v.x, -v.z, v.y]
 }
 
+/// The axis change of [`y_up_to_source`] as a transform.
+const Y_UP_TO_SOURCE: Affine3A = Affine3A::from_cols(Vec3A::X, Vec3A::Z, Vec3A::NEG_Y, Vec3A::ZERO);
+
+/// Frame rate animations are sampled at, unless the caller picks another.
+pub const DEFAULT_FPS: f32 = 30.0;
+
+/// Mesh objects whose name starts with this are only for reference while
+/// animating (such as the arms in BMod's viewmodel rig) and are skipped.
+pub const REFERENCE_PREFIX: &str = "bmod_ref";
+
+/// Everything BMod reads from a model file.
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    pub mesh: Mesh,
+    /// Present when the file has an armature or animated objects.
+    pub skeleton: Option<Skeleton>,
+    /// Sampled animations; empty without a skeleton. Names are sanitized and unique.
+    pub animations: Vec<Animation>,
+}
+
 pub fn load_model(path: &Path, log: Logger) -> Result<Mesh> {
+    Ok(load_scene(path, DEFAULT_FPS, log)?.mesh)
+}
+
+/// Loads a model with its skeleton and animations (glTF only; OBJ files have neither).
+/// Animations are sampled at `fps`.
+pub fn load_scene(path: &Path, fps: f32, log: Logger) -> Result<Scene> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let mut mesh = match ext.as_str() {
-        "glb" | "gltf" => load_gltf(path, log)?,
-        "obj" => load_obj(path, log)?,
+    if !(fps.is_finite() && fps > 0.0) {
+        bail!("frame rate must be a positive number");
+    }
+    let mut scene = match ext.as_str() {
+        "glb" | "gltf" => load_gltf(path, fps, log)?,
+        "obj" => Scene { mesh: load_obj(path, log)?, ..Default::default() },
         other => bail!(
             "unsupported model format '.{other}' (supported: {})",
             crate::MODEL_EXTENSIONS.join(", ")
         ),
     };
+    let mesh = &mut scene.mesh;
     if mesh.triangles.is_empty() {
-        bail!("{} contains no triangles", path.display());
+        bail!("{} contains no triangles (objects named {REFERENCE_PREFIX}… are skipped)", path.display());
     }
     mesh.prune_unused();
     if !mesh.is_finite() {
         bail!("{} contains invalid (NaN/infinite) vertex data", path.display());
     }
-    Ok(mesh)
+    Ok(scene)
 }
 
-fn load_gltf(path: &Path, log: Logger) -> Result<Mesh> {
+/// A node's transform split up, so animation channels can replace one part.
+#[derive(Clone, Copy)]
+struct Trs {
+    t: Vec3,
+    r: Quat,
+    s: Vec3,
+}
+
+impl Trs {
+    fn of(node: &gltf::Node) -> Self {
+        let (t, r, s) = node.transform().decomposed();
+        Self { t: Vec3::from(t), r: Quat::from_array(r).normalize(), s: Vec3::from(s) }
+    }
+
+    fn affine(&self) -> Affine3A {
+        Affine3A::from_scale_rotation_translation(self.s, self.r, self.t)
+    }
+}
+
+/// The node hierarchy of a glTF file, and which nodes are bones.
+struct Graph {
+    parent: Vec<Option<usize>>,
+    /// Every node, parents before children: the default scene's nodes in file
+    /// order (depth-first), then nodes outside it.
+    order: Vec<usize>,
+    rest: Vec<Trs>,
+    /// Bone index of each node that is a bone.
+    bone: Vec<Option<usize>>,
+}
+
+impl Graph {
+    fn worlds(&self, local: &[Trs]) -> Vec<Affine3A> {
+        let mut world = vec![Affine3A::IDENTITY; local.len()];
+        for &n in &self.order {
+            let l = local[n].affine();
+            world[n] = match self.parent[n] {
+                Some(p) => world[p] * l,
+                None => l,
+            };
+        }
+        world
+    }
+
+    /// The bone of `node` itself or of its nearest ancestor that is a bone.
+    fn bone_above(&self, mut node: usize) -> Option<usize> {
+        loop {
+            if let Some(b) = self.bone[node] {
+                return Some(b);
+            }
+            node = self.parent[node]?;
+        }
+    }
+}
+
+fn depth_first(roots: impl Iterator<Item = usize>, children: &[Vec<usize>], seen: &mut [bool], out: &mut Vec<usize>) {
+    let mut stack: Vec<usize> = roots.collect();
+    stack.reverse();
+    while let Some(n) = stack.pop() {
+        if std::mem::replace(&mut seen[n], true) {
+            continue;
+        }
+        out.push(n);
+        stack.extend(children[n].iter().rev());
+    }
+}
+
+fn load_gltf(path: &Path, fps: f32, log: Logger) -> Result<Scene> {
     let (doc, buffers, _) =
         gltf::import(path).with_context(|| format!("failed to read glTF {}", path.display()))?;
     let scene = doc
         .default_scene()
         .or_else(|| doc.scenes().next())
         .context("glTF file has no scenes")?;
+    let buffer = |b: gltf::Buffer| Some(&buffers[b.index()].0[..]);
 
+    // --- Node graph ---
+    let count = doc.nodes().len();
+    let children: Vec<Vec<usize>> = doc.nodes().map(|n| n.children().map(|c| c.index()).collect()).collect();
+    let mut parent = vec![None; count];
+    for (n, kids) in children.iter().enumerate() {
+        for &c in kids {
+            parent[c] = Some(n);
+        }
+    }
+    let mut seen = vec![false; count];
+    let mut order = Vec::with_capacity(count);
+    depth_first(scene.nodes().map(|n| n.index()), &children, &mut seen, &mut order);
+    let in_scene = order.len();
+    depth_first((0..count).filter(|&n| parent[n].is_none()), &children, &mut seen, &mut order);
+    let rest: Vec<Trs> = doc.nodes().map(|n| Trs::of(&n)).collect();
+
+    // --- Bones: skin joints and animated nodes, in node order ---
+    let mut is_bone = vec![false; count];
+    for skin in doc.skins() {
+        for j in skin.joints() {
+            is_bone[j.index()] = true;
+        }
+    }
+    for channel in doc.animations().flat_map(|a| a.channels()) {
+        if channel.target().property() != gltf::animation::Property::MorphTargetWeights {
+            is_bone[channel.target().node().index()] = true;
+        }
+    }
+    let mut graph = Graph { parent, order, rest, bone: vec![None; count] };
+    let bone_nodes: Vec<usize> = graph.order.iter().copied().filter(|&n| is_bone[n]).collect();
+    let animated = !bone_nodes.is_empty();
+    for (i, &n) in bone_nodes.iter().enumerate() {
+        graph.bone[n] = Some(i);
+    }
+    // Geometry that hangs from no bone needs a static bone of its own, first.
+    let needs_root = graph.order[..in_scene].iter().any(|&n| {
+        let node = doc.nodes().nth(n).unwrap();
+        animated && node.mesh().is_some() && !is_reference(&node) && node.skin().is_none() && graph.bone_above(n).is_none()
+    });
+    let first = needs_root as usize;
+    for b in graph.bone.iter_mut().flatten() {
+        *b += first;
+    }
+
+    // Rest pose, composed exactly as for static models so their output doesn't change.
+    let mut rest_world = vec![Mat4::IDENTITY; count];
+    for &n in &graph.order {
+        let local = Mat4::from_cols_array_2d(&doc.nodes().nth(n).unwrap().transform().matrix());
+        rest_world[n] = graph.parent[n].map_or(Mat4::IDENTITY, |p| rest_world[p]) * local;
+    }
+    let scaled_bones = bone_nodes.iter().any(|&n| has_scale(&Affine3A::from_mat4(rest_world[n])));
+
+    let skeleton = animated.then(|| {
+        let mut bones = Vec::with_capacity(bone_nodes.len() + first);
+        if needs_root {
+            bones.push(Bone { name: "root".into(), parent: None, bind: Affine3A::IDENTITY });
+        }
+        for &n in &bone_nodes {
+            let node = doc.nodes().nth(n).unwrap();
+            let base = node.name().map(str::to_string).unwrap_or_else(|| format!("bone_{n}"));
+            let mut name = base.clone();
+            for k in 2.. {
+                if !bones.iter().any(|b: &Bone| b.name == name) {
+                    break;
+                }
+                name = format!("{base}_{k}");
+            }
+            let bind = to_source(Affine3A::from_mat4(rest_world[n]));
+            bones.push(Bone { name, parent: graph.parent[n].and_then(|p| graph.bone_above(p)), bind });
+        }
+        Skeleton { bones }
+    });
+    if skeleton.as_ref().is_some_and(|s| s.bones.len() > MAX_BONES) {
+        bail!("the model has {} bones; Source allows at most {MAX_BONES}", skeleton.unwrap().bones.len());
+    }
+
+    // --- Geometry ---
     let mut mesh = Mesh::default();
     let mut missing_uvs = false;
-    // Depth-first in file order (pushed reversed), so slots and parts list in the outliner's order.
-    let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
-    stack.reverse();
-
-    while let Some((node, parent)) = stack.pop() {
-        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-        let first_child = stack.len();
-        stack.extend(node.children().map(|c| (c, world)));
-        stack[first_child..].reverse();
-
+    let mut too_many_links = 0usize;
+    for &n in &graph.order[..in_scene] {
+        let node = doc.nodes().nth(n).unwrap();
         let Some(gmesh) = node.mesh() else { continue };
+        if is_reference(&node) {
+            log(&format!("skipping reference object '{}'", node.name().unwrap_or("?")));
+            continue;
+        }
         // Blender names the node after the object and the mesh after its data block.
         let part = match (node.name(), gmesh.name()) {
             (Some(name), _) | (None, Some(name)) => mesh.part_slot(name),
             (None, None) => mesh.part_slot(&format!("part_{}", node.index())),
         };
-        let normal_mat = Mat3::from_mat4(world).inverse().transpose();
-        let mirrored = world.determinant() < 0.0;
+        let world = rest_world[n];
+        let rigid = (world, Mat3::from_mat4(world).inverse().transpose(), world.determinant() < 0.0);
+        let rigid_links = Links::single(graph.bone_above(n).unwrap_or(0) as u16);
+        // Joint matrices for a skinned mesh: joint pose times inverse bind matrix.
+        let skin: Option<Vec<(Mat4, u16)>> = node.skin().map(|skin| {
+            let ibms: Vec<Mat4> = skin
+                .reader(buffer)
+                .read_inverse_bind_matrices()
+                .map(|m| m.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+                .unwrap_or_default();
+            skin.joints()
+                .enumerate()
+                .map(|(k, j)| {
+                    let ibm = ibms.get(k).copied().unwrap_or(Mat4::IDENTITY);
+                    (rest_world[j.index()] * ibm, graph.bone[j.index()].unwrap_or(0) as u16)
+                })
+                .collect()
+        });
 
         for prim in gmesh.primitives() {
             if prim.mode() != gltf::mesh::Mode::Triangles {
@@ -83,7 +271,7 @@ fn load_gltf(path: &Path, log: Logger) -> Result<Mesh> {
                 (None, Some(i)) => mesh.material_slot(&format!("material_{i}")),
                 (None, None) => mesh.material_slot("default"),
             };
-            let reader = prim.reader(|b| Some(&buffers[b.index()]));
+            let reader = prim.reader(buffer);
             let Some(positions) = reader.read_positions() else { continue };
             let positions: Vec<[f32; 3]> = positions.collect();
             let indices: Vec<u32> = match reader.read_indices() {
@@ -97,32 +285,224 @@ fn load_gltf(path: &Path, log: Logger) -> Result<Mesh> {
             let uvs: Option<Vec<[f32; 2]>> =
                 reader.read_tex_coords(0).map(|t| t.into_f32().collect());
             missing_uvs |= uvs.is_none();
+            // Per vertex: up to four (joint, weight) pairs.
+            let weights: Option<Vec<[(u16, f32); 4]>> = match (&skin, reader.read_joints(0), reader.read_weights(0)) {
+                (Some(_), Some(j), Some(w)) => Some(
+                    j.into_u16()
+                        .zip(w.into_f32())
+                        .map(|(j, w)| std::array::from_fn(|k| (j[k], w[k])))
+                        .collect(),
+                ),
+                _ => None,
+            };
 
-            let vertex = |i: u32| -> Result<Vertex> {
+            // Each vertex's transform to world space (with its normal matrix and
+            // whether it mirrors), and the bones it follows.
+            let mut placement = |i: usize| -> Result<((Mat4, Mat3, bool), Links)> {
+                let (Some(skin), Some(weights)) = (&skin, &weights) else { return Ok((rigid, rigid_links)) };
+                let pairs = weights.get(i).context("glTF joint data shorter than positions")?;
+                let mut m = Mat4::ZERO;
+                let mut links = Vec::with_capacity(4);
+                for &(j, w) in pairs.iter().filter(|(_, w)| *w > 0.0) {
+                    let (joint, bone) = *skin.get(j as usize).context("glTF joint index out of range")?;
+                    m += joint * w;
+                    links.push((bone, w));
+                }
+                let total: f32 = links.iter().map(|(_, w)| w).sum();
+                match Links::from_weights(links) {
+                    Some((links, dropped)) => {
+                        too_many_links += dropped as usize;
+                        let m = m * (1.0 / total);
+                        Ok(((m, Mat3::from_mat4(m).inverse().transpose(), m.determinant() < 0.0), links))
+                    }
+                    None => Ok((rigid, rigid_links)), // no weights: treat as rigid
+                }
+            };
+
+            let mut vertex = |i: u32| -> Result<(Vertex, bool)> {
                 let i = i as usize;
                 let p = *positions.get(i).context("glTF index out of range")?;
-                let pos = world.transform_point3(Vec3::from(p));
+                let ((m, normal_mat, mirrored), links) = placement(i)?;
+                let pos = m.transform_point3(Vec3::from(p));
                 let n = normal_mat * Vec3::from(normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]));
                 // glTF UVs have a top-left origin; SMD expects bottom-left.
                 let uv = uvs.as_ref().and_then(|u| u.get(i)).copied().unwrap_or([0.0, 0.0]);
-                Ok(Vertex {
-                    pos: y_up_to_source(pos),
-                    normal: y_up_to_source(n.try_normalize().unwrap_or(Vec3::Y)),
-                    uv: [uv[0], 1.0 - uv[1]],
-                    links: Default::default(),
-                })
+                Ok((
+                    Vertex {
+                        pos: y_up_to_source(pos),
+                        normal: y_up_to_source(n.try_normalize().unwrap_or(Vec3::Y)),
+                        uv: [uv[0], 1.0 - uv[1]],
+                        links,
+                    },
+                    mirrored,
+                ))
             };
             for tri in indices.as_chunks::<3>().0 {
-                let [a, b, c] = [vertex(tri[0])?, vertex(tri[1])?, vertex(tri[2])?];
+                let [(a, mirrored), (b, _), (c, _)] = [vertex(tri[0])?, vertex(tri[1])?, vertex(tri[2])?];
                 mesh.push(if mirrored { [a, c, b] } else { [a, b, c] }, material, part);
             }
         }
     }
-
     if missing_uvs {
         log("warning: some meshes have no UV map; they will show a single texel of the texture");
     }
-    Ok(mesh)
+    if too_many_links > 0 {
+        log(&format!(
+            "note: {too_many_links} vertices had more than {MAX_LINKS} bone weights; kept the {MAX_LINKS} strongest (Source's limit)"
+        ));
+    }
+
+    // --- Animations ---
+    let mut animations: Vec<Animation> = Vec::new();
+    if let Some(skeleton) = &skeleton {
+        let mut scaled = false;
+        for (a, anim) in doc.animations().enumerate() {
+            let channels = read_channels(&anim, buffer);
+            scaled |= channels.iter().any(|c| c.is_scale && c.values.iter().any(|v| (Vec3::from_slice(&v[..3]) - Vec3::ONE).abs().max_element() > 1e-3));
+            let duration = channels.iter().filter_map(|c| c.times.last()).fold(0.0f32, |a, &b| a.max(b));
+            let frames = (duration * fps).round() as usize + 1;
+            let raw = anim.name().map(str::to_string).unwrap_or_else(|| format!("anim_{a}"));
+            let name = unique(crate::sanitize_name(&raw), &animations, a);
+            let mut local = graph.rest.clone();
+            let frames = (0..frames)
+                .map(|f| {
+                    let t = (f as f32 / fps).min(duration);
+                    local.clone_from(&graph.rest);
+                    for c in &channels {
+                        c.apply(t, &mut local[c.node]);
+                    }
+                    let world = graph.worlds(&local);
+                    let mut pose = vec![Affine3A::IDENTITY; skeleton.bones.len()];
+                    for &n in &bone_nodes {
+                        pose[graph.bone[n].unwrap()] = to_source(world[n]);
+                    }
+                    pose
+                })
+                .collect();
+            animations.push(Animation { name, fps, frames });
+        }
+        if scaled {
+            log("warning: Source bones can't scale; animated scale is ignored");
+        }
+        if scaled_bones {
+            log("note: the armature is scaled; its bones were made unscaled (the mesh keeps its shape)");
+        }
+    }
+
+    Ok(Scene { mesh, skeleton, animations })
+}
+
+/// Most bones in one Source model (MAXSTUDIOBONES).
+pub const MAX_BONES: usize = 256;
+
+fn is_reference(node: &gltf::Node) -> bool {
+    node.name().is_some_and(|n| n.to_ascii_lowercase().starts_with(REFERENCE_PREFIX))
+}
+
+/// A glTF world transform as a rigid transform in Source space.
+fn to_source(t: Affine3A) -> Affine3A {
+    rigid(Y_UP_TO_SOURCE * t * Y_UP_TO_SOURCE.inverse())
+}
+
+/// `name`, or `name_2`, `name_3`, … if an earlier animation already has it.
+fn unique(name: String, taken: &[Animation], index: usize) -> String {
+    let base = if name.is_empty() { format!("anim_{index}") } else { name };
+    let mut name = base.clone();
+    for k in 2.. {
+        if !taken.iter().any(|a| a.name == name) {
+            break;
+        }
+        name = format!("{base}_{k}");
+    }
+    name
+}
+
+/// One animation channel, read into plain arrays.
+struct Channel {
+    node: usize,
+    is_scale: bool,
+    is_rotation: bool,
+    interpolation: gltf::animation::Interpolation,
+    times: Vec<f32>,
+    /// One value per key (three per key for cubic splines: in-tangent, value, out-tangent).
+    /// Vectors use the first three components.
+    values: Vec<[f32; 4]>,
+}
+
+fn read_channels<'a, 's>(anim: &gltf::Animation<'a>, buffer: impl Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>) -> Vec<Channel> {
+    use gltf::animation::util::ReadOutputs;
+    anim.channels()
+        .filter_map(|channel| {
+            let reader = channel.reader(buffer.clone());
+            let times: Vec<f32> = reader.read_inputs()?.collect();
+            let vec3 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+            let (values, is_scale, is_rotation): (Vec<[f32; 4]>, _, _) = match reader.read_outputs()? {
+                ReadOutputs::Translations(t) => (t.map(vec3).collect(), false, false),
+                ReadOutputs::Scales(s) => (s.map(vec3).collect(), true, false),
+                ReadOutputs::Rotations(r) => (r.into_f32().collect(), false, true),
+                ReadOutputs::MorphTargetWeights(_) => return None,
+            };
+            let interpolation = channel.sampler().interpolation();
+            let per_key = if interpolation == gltf::animation::Interpolation::CubicSpline { 3 } else { 1 };
+            if times.is_empty() || values.len() < times.len() * per_key {
+                return None;
+            }
+            Some(Channel { node: channel.target().node().index(), is_scale, is_rotation, interpolation, times, values })
+        })
+        .collect()
+}
+
+impl Channel {
+    /// Sets the animated part of `trs` to this channel's value at time `t`.
+    fn apply(&self, t: f32, trs: &mut Trs) {
+        let v = self.sample(t);
+        if self.is_rotation {
+            trs.r = Quat::from_vec4(v).normalize();
+        } else if self.is_scale {
+            trs.s = v.truncate();
+        } else {
+            trs.t = v.truncate();
+        }
+    }
+
+    fn sample(&self, t: f32) -> Vec4 {
+        use gltf::animation::Interpolation;
+        let cubic = self.interpolation == Interpolation::CubicSpline;
+        let value = |k: usize| Vec4::from(if cubic { self.values[k * 3 + 1] } else { self.values[k] });
+        let last = self.times.len() - 1;
+        // Key at or before t.
+        let k = self.times.partition_point(|&x| x <= t).saturating_sub(1);
+        if t <= self.times[0] {
+            return value(0);
+        }
+        if k >= last {
+            return value(last);
+        }
+        let (t0, t1) = (self.times[k], self.times[k + 1]);
+        let dt = t1 - t0;
+        let s = if dt > 0.0 { (t - t0) / dt } else { 0.0 };
+        match self.interpolation {
+            Interpolation::Step => value(k),
+            Interpolation::Linear if self.is_rotation => {
+                let a = Quat::from_vec4(value(k)).normalize();
+                let mut b = Quat::from_vec4(value(k + 1)).normalize();
+                if a.dot(b) < 0.0 {
+                    b = -b; // the short way round
+                }
+                Vec4::from(a.slerp(b, s))
+            }
+            Interpolation::Linear => value(k).lerp(value(k + 1), s),
+            Interpolation::CubicSpline => {
+                let out_tangent = Vec4::from(self.values[k * 3 + 2]) * dt;
+                let in_tangent = Vec4::from(self.values[(k + 1) * 3]) * dt;
+                let (s2, s3) = (s * s, s * s * s);
+                value(k) * (2.0 * s3 - 3.0 * s2 + 1.0)
+                    + out_tangent * (s3 - 2.0 * s2 + s)
+                    + value(k + 1) * (-2.0 * s3 + 3.0 * s2)
+                    + in_tangent * (s3 - s2)
+            }
+        }
+    }
 }
 
 fn load_obj(path: &Path, log: Logger) -> Result<Mesh> {
@@ -265,6 +645,116 @@ mod tests {
         assert_eq!(mesh.parts, ["printer", "screen"]);
         assert_eq!(mesh.materials, ["body", "money"]);
         assert_eq!(mesh.part_triangle_counts(), [12, 2]);
+    }
+
+    fn fixture(name: &str) -> Scene {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name);
+        load_scene(&path, DEFAULT_FPS, &|_| {}).unwrap()
+    }
+
+    /// Rotation angle in degrees between two transforms' orientations.
+    fn angle(a: Affine3A, b: Affine3A) -> f32 {
+        let (_, qa, _) = a.to_scale_rotation_translation();
+        let (_, qb, _) = b.to_scale_rotation_translation();
+        qa.angle_between(qb).to_degrees()
+    }
+
+    #[test]
+    fn static_files_have_no_skeleton() {
+        let scene = fixture("printer.glb");
+        assert!(scene.skeleton.is_none() && scene.animations.is_empty());
+        assert!(scene.mesh.triangles.iter().flatten().all(|v| v.links.is_default()));
+    }
+
+    #[test]
+    fn gltf_skin_and_bone_parented_objects() {
+        let scene = fixture("hammer_rig.glb");
+        let skel = scene.skeleton.as_ref().unwrap();
+        let names: Vec<&str> = skel.bones.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["ValveBiped.Bip01_R_Forearm", "ValveBiped.Bip01_R_Hand", "hammer", "ValveBiped.Bip01_R_Finger0"]);
+        let parents: Vec<Option<usize>> = skel.bones.iter().map(|b| b.parent).collect();
+        assert_eq!(parents, [None, Some(0), Some(1), Some(1)], "the Armature node is folded away");
+        // The reference mesh and its material are gone.
+        // Depth first: "Head" hangs under the hammer bone, which comes before "Sleeve".
+        assert_eq!(scene.mesh.parts, ["head", "sleeve"]);
+        assert_eq!(scene.mesh.materials, ["metal", "handle"]);
+
+        // "Head" is parented to the hammer bone: 0.06..0.14 along it, 5 cm thick.
+        let hammer = skel.bones[2].bind.inverse();
+        let head = scene.mesh.subset(&[0]);
+        assert_eq!(head.triangles.len(), 12);
+        for v in head.triangles.iter().flatten() {
+            assert_eq!(v.links, Links::single(2));
+            let p = hammer.transform_point3(Vec3::from(v.pos));
+            assert!((0.059..0.141).contains(&p.x) && p.y.abs() < 0.026 && p.z.abs() < 0.026, "{p}");
+        }
+
+        // Skinned sleeve: one bone, two (hand listed twice), or four cut down to three.
+        let mut kinds = std::collections::BTreeSet::new();
+        for v in scene.mesh.subset(&[1]).triangles.iter().flatten() {
+            let l: Vec<(u16, f32)> = v.links.iter().map(|(b, w)| (b, (w * 1000.0).round() / 1000.0)).collect();
+            kinds.insert(format!("{l:?}"));
+        }
+        let expected = [
+            vec![(0, 1.0)],
+            vec![(1, 0.7), (0, 0.3)],
+            vec![(1, 0.444), (2, 0.333), (3, 0.222)],
+        ];
+        let expected: std::collections::BTreeSet<String> = expected.iter().map(|l| format!("{l:?}")).collect();
+        assert_eq!(kinds, expected);
+    }
+
+    #[test]
+    fn gltf_animations_are_sampled() {
+        let scene = fixture("hammer_rig.glb");
+        let skel = scene.skeleton.as_ref().unwrap();
+        let names: Vec<&str> = scene.animations.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["idle", "draw", "swing"]);
+        let frames: Vec<usize> = scene.animations.iter().map(|a| a.frames.len()).collect();
+        assert_eq!(frames, [31, 16, 13]);
+        let [idle, draw, swing] = &scene.animations[..] else { panic!() };
+        assert!((swing.duration() - 0.4).abs() < 1e-6);
+        let bind = skel.locals(&skel.bind_pose());
+
+        // Step: the hand jumps from 20 to 25 degrees exactly at 0.5 s.
+        assert!(angle(skel.locals(&idle.frames[14])[1], bind[1]) < 1e-2);
+        assert!((angle(skel.locals(&idle.frames[15])[1], bind[1]) - 5.0).abs() < 1e-2);
+
+        // Linear translation: the forearm starts 20 cm lower (glTF -Y is Source -Z).
+        let drop = draw.frames[0][0].translation - skel.bones[0].bind.translation;
+        assert!(drop.abs_diff_eq(Vec3A::new(0.0, 0.0, -0.2), 1e-5), "{drop}");
+
+        // Slerp: halfway through the swing the forearm has turned 45 of 90 degrees.
+        assert!((angle(swing.frames[6][0], skel.bones[0].bind) - 45.0).abs() < 1e-2);
+        assert!((angle(swing.frames[12][0], skel.bones[0].bind) - 90.0).abs() < 1e-2);
+
+        // Cubic spline: the hand's offset from the forearm at 0.2 s is (0.25, 0.1, 0) in
+        // glTF axes, which is (0.25, 0, 0.1) in Source's.
+        let hand = skel.locals(&swing.frames[6])[1].translation;
+        assert!(hand.abs_diff_eq(Vec3A::new(0.25, 0.0, 0.1), 1e-5), "{hand}");
+        // The hammer is carried along without its own channel.
+        let carried = skel.locals(&swing.frames[6])[2];
+        assert!(carried.abs_diff_eq(bind[2], 1e-5));
+    }
+
+    #[test]
+    fn gltf_object_animation_gets_a_static_root() {
+        let scene = fixture("fan.glb");
+        let skel = scene.skeleton.as_ref().unwrap();
+        let names: Vec<&str> = skel.bones.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["root", "Blades"]);
+        assert_eq!(scene.mesh.parts, ["base", "blades"]);
+        assert!(scene.mesh.subset(&[0]).triangles.iter().flatten().all(|v| v.links == Links::single(0)));
+        assert!(scene.mesh.subset(&[1]).triangles.iter().flatten().all(|v| v.links == Links::single(1)));
+        let spin = &scene.animations[0];
+        assert_eq!((spin.name.as_str(), spin.frames.len()), ("spin", 31));
+        // Half a turn about Source's vertical axis at 0.5 s, and none at the end.
+        let half = spin.frames[15][1];
+        assert!((angle(half, skel.bones[1].bind) - 180.0).abs() < 1e-2);
+        assert!(half.matrix3.z_axis.abs_diff_eq(Vec3A::Z, 1e-5));
+        assert!(angle(spin.frames[30][1], skel.bones[1].bind) < 1e-2);
+        // The blades sit 32 cm up (glTF +Y is Source +Z).
+        assert!(skel.bones[1].bind.translation.abs_diff_eq(Vec3A::new(0.0, 0.0, 0.32), 1e-6));
     }
 
     #[test]

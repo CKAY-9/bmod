@@ -7,6 +7,17 @@ printer.glb + printer_body.png + printer_money.png
     "Money printer": a box (material "Body") with a screen strip on the front
     (material "Money") whose texture tiles vertically, for testing scrolling.
     The box and strip are separate objects ("Printer", "Screen"), for testing bodygroups.
+hammer_rig.glb
+    A rigged "arm" holding a hammer, laid out like a Blender export: an "Armature"
+    node (moved and turned, so its transform has to be folded into the bones) with
+    the bones ValveBiped.Bip01_R_Forearm -> ValveBiped.Bip01_R_Hand -> hammer, and
+    ValveBiped.Bip01_R_Finger0 under the hand. "Sleeve" is skinned (some vertices to
+    four bones), "Head" is parented straight to the hammer bone, and "bmod_ref_arms"
+    is a reference mesh BMod must skip. Animations: "idle" (step), "draw" (linear
+    translation) and "swing" (linear rotation and cubic-spline translation).
+fan.glb
+    Object animation without an armature: a static "Base" and "Blades" spinning
+    once a second about the vertical axis ("spin").
 
 Everything is Y-up in metres, like a Blender export. glTF UVs use a top-left origin.
 """
@@ -14,6 +25,7 @@ import json
 import struct
 from pathlib import Path
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 OUT = Path(__file__).resolve().parent
@@ -153,7 +165,175 @@ def make_printer():
     img.save(OUT / "printer_money.png")
 
 
+class Builder:
+    """Accumulates buffer views and accessors for a hand-built glTF document."""
+
+    def __init__(self):
+        self.blob, self.views, self.accessors = b"", [], []
+
+    def add(self, values, kind, comp=5126, minmax=False):
+        fmt = {5126: "f", 5123: "H", 5121: "B"}[comp]
+        width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}[kind]
+        flat = [x for v in values for x in (v if isinstance(v, (list, tuple)) else [v])]
+        data = struct.pack(f"<{len(flat)}{fmt}", *flat)
+        self.blob += b"\0" * (-len(self.blob) % 4)
+        self.views.append({"buffer": 0, "byteOffset": len(self.blob), "byteLength": len(data)})
+        self.blob += data
+        acc = {"bufferView": len(self.views) - 1, "componentType": comp, "count": len(flat) // width, "type": kind}
+        if minmax:
+            cols = [flat[i::width] for i in range(width)]
+            acc["min"], acc["max"] = [min(c) for c in cols], [max(c) for c in cols]
+        self.accessors.append(acc)
+        return len(self.accessors) - 1
+
+    def prim(self, p, material, joints=None, weights=None):
+        attrs = {
+            "POSITION": self.add(p.pos, "VEC3", minmax=True),
+            "NORMAL": self.add(p.nrm, "VEC3"),
+            "TEXCOORD_0": self.add([(u, 1 - v) for u, v in p.uv], "VEC2"),
+        }
+        if joints is not None:
+            attrs["JOINTS_0"] = self.add(joints, "VEC4", 5121)
+            attrs["WEIGHTS_0"] = self.add(weights, "VEC4")
+        return {"attributes": attrs, "indices": self.add(p.idx, "SCALAR", 5123), "material": material}
+
+    def write(self, path, doc):
+        self.blob += b"\0" * (-len(self.blob) % 4)
+        doc.update({"asset": {"version": "2.0"}, "buffers": [{"byteLength": len(self.blob)}],
+                    "bufferViews": self.views, "accessors": self.accessors})
+        js = json.dumps(doc).encode()
+        js += b" " * (-len(js) % 4)
+        glb = struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(js) + 8 + len(self.blob))
+        glb += struct.pack("<II", len(js), 0x4E4F534A) + js + struct.pack("<II", len(self.blob), 0x004E4942) + self.blob
+        path.write_bytes(glb)
+
+
+def quat(axis, degrees):
+    """Unit quaternion as glTF's (x, y, z, w)."""
+    a = np.asarray(axis, float)
+    a = a / np.linalg.norm(a)
+    h = np.radians(degrees) / 2
+    return [*(a * np.sin(h)), np.cos(h)]
+
+
+def trs(t=(0, 0, 0), r=(0, 0, 0, 1)):
+    x, y, z, w = r
+    rot = np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+    m = np.eye(4)
+    m[:3, :3], m[:3, 3] = rot, t
+    return m
+
+
+def box(sx, sy, sz, x0=0.0):
+    """Box from x0 to x0 + sx along X, centred on Y and Z."""
+    p = Prim()
+    for n, quad in box_faces(sz, sx, sy):  # box_faces stands on Y; turn it to lie along X
+        p.quad((n[1], n[2], n[0]), [(y + x0, z, x) for x, y, z in quad], FULL_UV)
+    return p
+
+
+def make_hammer_rig():
+    b = Builder()
+    # Nodes: 0 Armature, 1 forearm, 2 hand, 3 hammer, 4 finger, 5 Sleeve, 6 Head, 7 bmod_ref_arms
+    arm_t, arm_r = (0.0, 0.05, -0.02), quat((0, 1, 0), 30)
+    bones = [  # (name, parent node, translation, rotation)
+        ("ValveBiped.Bip01_R_Forearm", 0, (0.0, 0.0, 0.0), quat((0, 0, 1), 10)),
+        ("ValveBiped.Bip01_R_Hand", 1, (0.25, 0.0, 0.0), quat((1, 0, 0), 20)),
+        ("hammer", 2, (0.05, 0.0, 0.0), (0, 0, 0, 1)),
+        ("ValveBiped.Bip01_R_Finger0", 2, (0.04, 0.01, 0.02), quat((0, 1, 0), -15)),
+    ]
+    world = {0: trs(arm_t, arm_r)}
+    for i, (_, parent, t, r) in enumerate(bones, start=1):
+        world[i] = world[parent] @ trs(t, r)
+    joints = [1, 2, 3, 4]
+    ibm = [list(np.linalg.inv(world[j]).T.flatten()) for j in joints]  # glTF matrices are column-major
+
+    # Sleeve: modelled in world space (inverse bind matrices undo the bind pose).
+    sleeve = box(0.3, 0.06, 0.06)
+    sw = world[0]
+    sleeve.pos = [tuple((sw @ [*p, 1])[:3]) for p in sleeve.pos]
+    sleeve.nrm = [tuple(sw[:3, :3] @ n) for n in sleeve.nrm]
+    jw, ww = [], []
+    for k, _ in enumerate(sleeve.pos):
+        local_x = box(0.3, 0.06, 0.06).pos[k][0]
+        if local_x < 0.15:
+            jw.append((0, 0, 0, 0)); ww.append((1, 0, 0, 0))
+        elif k % 2:
+            jw.append((0, 1, 2, 3)); ww.append((0.1, 0.4, 0.3, 0.2))  # four bones: the lightest is dropped
+        else:
+            jw.append((1, 0, 1, 0)); ww.append((0.5, 0.3, 0.2, 0))  # hand listed twice
+    ref = box(0.1, 0.02, 0.02)
+
+    meshes = [
+        {"name": "Sleeve", "primitives": [b.prim(sleeve, 0, jw, ww)]},
+        {"name": "Head", "primitives": [b.prim(box(0.08, 0.05, 0.05, -0.04), 1)]},
+        {"name": "Arms", "primitives": [b.prim(ref, 2, [(1, 0, 0, 0)] * len(ref.pos), [(1, 0, 0, 0)] * len(ref.pos))]},
+    ]
+    nodes = [{"name": "Armature", "translation": list(arm_t), "rotation": arm_r, "children": [1, 5, 7]}]
+    children = {1: [2], 2: [3, 4], 3: [6]}
+    for i, (name, _, t, r) in enumerate(bones, start=1):
+        node = {"name": name, "translation": list(t), "rotation": list(r)}
+        if i in children:
+            node["children"] = children[i]
+        nodes.append(node)
+    nodes += [
+        {"name": "Sleeve", "mesh": 0, "skin": 0},
+        {"name": "Head", "mesh": 1, "translation": [0.1, 0.0, 0.0]},
+        {"name": "bmod_ref_arms", "mesh": 2, "skin": 0},
+    ]
+
+    def channel(anim, node, path, times, values, interp="LINEAR"):
+        kind = "VEC4" if path == "rotation" else "VEC3"
+        anim["samplers"].append({"input": b.add(times, "SCALAR", minmax=True), "output": b.add(values, kind),
+                                 "interpolation": interp})
+        anim["channels"].append({"sampler": len(anim["samplers"]) - 1, "target": {"node": node, "path": path}})
+
+    idle = {"name": "idle", "samplers": [], "channels": []}
+    channel(idle, 2, "rotation", [0.0, 0.5, 1.0], [quat((1, 0, 0), 20), quat((1, 0, 0), 25), quat((1, 0, 0), 20)], "STEP")
+    draw = {"name": "draw", "samplers": [], "channels": []}
+    channel(draw, 1, "translation", [0.0, 0.5], [(0.0, -0.2, 0.0), (0.0, 0.0, 0.0)])
+    swing = {"name": "Swing", "samplers": [], "channels": []}
+    channel(swing, 1, "rotation", [0.0, 0.4], [quat((0, 0, 1), 10), quat((0, 0, 1), -80)])
+    # Cubic spline: (in-tangent, value, out-tangent) per key.
+    channel(swing, 2, "translation", [0.0, 0.4],
+            [(0, 0, 0), (0.25, 0, 0), (0, 0.5, 0), (0, -0.5, 0), (0.25, 0.1, 0), (0, 0, 0)], "CUBICSPLINE")
+
+    b.write(OUT / "hammer_rig.glb", {
+        "scene": 0, "scenes": [{"nodes": [0]}], "nodes": nodes, "meshes": meshes,
+        "materials": [{"name": "Handle"}, {"name": "Metal"}, {"name": "Skin"}],
+        "skins": [{"joints": joints, "inverseBindMatrices": b.add(ibm, "MAT4")}],
+        "animations": [idle, draw, swing],
+    })
+
+
+def make_fan():
+    b = Builder()
+    base = Prim()
+    for n, quad in box_faces(0.2, 0.3, 0.2):
+        base.quad(n, quad, FULL_UV)
+    blades = Prim()
+    for n, quad in box_faces(0.5, 0.01, 0.05):
+        blades.quad(n, quad, FULL_UV)
+    times = [0.0, 0.25, 0.5, 0.75, 1.0]
+    turns = [quat((0, 1, 0), a) for a in (0, 90, 180, 270, 360)]
+    spin = {"name": "spin", "samplers": [
+        {"input": b.add(times, "SCALAR", minmax=True), "output": b.add(turns, "VEC4"), "interpolation": "LINEAR"}],
+        "channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}]}
+    b.write(OUT / "fan.glb", {
+        "scene": 0, "scenes": [{"nodes": [0, 1]}],
+        "nodes": [{"name": "Base", "mesh": 0}, {"name": "Blades", "mesh": 1, "translation": [0, 0.32, 0]}],
+        "meshes": [{"primitives": [b.prim(base, 0)]}, {"primitives": [b.prim(blades, 0)]}],
+        "materials": [{"name": "Fan"}], "animations": [spin],
+    })
+
+
 if __name__ == "__main__":
     make_cube()
     make_printer()
+    make_hammer_rig()
+    make_fan()
     print("fixtures written to", OUT)
