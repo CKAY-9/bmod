@@ -337,6 +337,9 @@ async fn convert(app: AppHandle, state: State<'_, AppState>, req: ConvertRequest
         texture_cache: bmod_core::texcache::default_dir(),
         fast_compile: settings.fast_compile,
         chunks: settings.compile_chunks,
+        kind: Default::default(),
+        animations: Vec::new(),
+        fps: bmod_core::import::DEFAULT_FPS,
     };
     tauri::async_runtime::spawn_blocking(move || {
         let log = |line: &str| {

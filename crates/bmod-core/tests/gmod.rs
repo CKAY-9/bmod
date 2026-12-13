@@ -167,3 +167,66 @@ fn exported_rig_reimports() {
     assert!(got.abs_diff_eq(expected.translation, 1e-2));
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// Converts the rigged fixture as a weapon with the real studiomdl and reads
+/// the compiled models back.
+#[test]
+#[ignore]
+fn converts_weapon() {
+    use bmod_core::{ConvertOptions, MaterialOptions, ModelKind, WeaponOptions, convert, inspect_model};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let out_root = std::env::temp_dir().join(format!("bmod-weapon-{}", std::process::id()));
+    std::fs::create_dir_all(&out_root).unwrap();
+    let model = root.join("hammer_rig.glb");
+    let info = inspect_model(&model, &|_| {}).unwrap();
+    assert!(info.has_right_hand);
+    let materials = info
+        .materials
+        .iter()
+        .map(|m| MaterialOptions { slot: m.name.clone(), texture: root.join("cube.png"), alpha: Default::default(), double_sided: false, scroll: None })
+        .collect();
+    let opts = ConvertOptions {
+        model,
+        materials,
+        name: "hammer".into(),
+        scale: 39.37,
+        surfaceprop: "metal".into(),
+        collision: Default::default(),
+        bodygroups: Vec::new(),
+        output_root: out_root.clone(),
+        model_dir: String::new(),
+        keep_sources: true,
+        tools: ToolPaths::default(),
+        texture_quality: bmod_core::TextureQuality::Fast,
+        texture_cache: None,
+        fast_compile: true,
+        chunks: 8,
+        kind: ModelKind::Weapon(WeaponOptions::default()),
+        animations: Vec::new(),
+        fps: 30.0,
+    };
+    let out = convert(&opts, &|l| println!("{l}")).unwrap();
+    assert_eq!(out.weapon_class.as_deref(), Some("bmod_hammer"));
+    assert_eq!(out.world_model.as_deref(), Some("models/bmod/w_hammer.mdl"));
+
+    let view = Mdl::parse(&std::fs::read(&out.mdl).unwrap()).unwrap();
+    let bones: Vec<&str> = view.bones.iter().map(|b| b.name.as_str()).collect();
+    println!("viewmodel bones {bones:?}");
+    assert_eq!(bones.len(), 4, "arm bones survive without vertices");
+    let seqs: Vec<(&str, &str)> = view.sequences.iter().map(|s| (s.name.as_str(), s.activity.as_str())).collect();
+    assert_eq!(seqs, [("idle", "ACT_VM_IDLE"), ("draw", "ACT_VM_DRAW"), ("swing", "ACT_VM_MISSCENTER")]);
+    // The hand was put on c_arms' rest pose.
+    let arms = Mdl::parse(&fs().require("models/weapons/c_arms_citizen.mdl").unwrap()).unwrap().skeleton();
+    let hand_rest = arms.bones[arms.find("ValveBiped.Bip01_R_Hand").unwrap()].bind;
+    let hand_here = view.skeleton().bones[1].bind;
+    assert!(hand_here.abs_diff_eq(hand_rest, 1e-2), "{hand_here:?} vs {hand_rest:?}");
+
+    let world = Mdl::parse(&std::fs::read(out.dir.join(out.world_model.unwrap())).unwrap()).unwrap();
+    assert_eq!(world.bones.len(), 1);
+    assert_eq!(world.bones[0].name, "ValveBiped.Bip01_R_Hand");
+    assert!(out.dir.join("models/bmod/w_hammer.phy").is_file());
+    let lua = std::fs::read_to_string(out.dir.join("lua/weapons/bmod_hammer.lua")).unwrap();
+    assert!(lua.contains("SWEP.ViewModel = \"models/bmod/c_hammer.mdl\""));
+    assert!(lua.contains("SWEP.SwingDelay = 0.4 "));
+    std::fs::remove_dir_all(out_root).ok();
+}

@@ -99,6 +99,9 @@ fn main() -> anyhow::Result<()> {
             texture_cache: None,
             fast_compile: true,
             chunks: bmod_core::convert::DEFAULT_CHUNKS,
+            kind: Default::default(),
+            animations: Vec::new(),
+            fps: bmod_core::import::DEFAULT_FPS,
         };
         let run = |opts: &ConvertOptions| {
             let err = convert(opts, log).unwrap_err().to_string();

@@ -10,6 +10,10 @@
 //! src/<name>_ref.smd                               (or <name>_ref1.smd, … when split into chunks)
 //! src/<name>_part_<part>.smd                       (one per part in a bodygroup)
 //! ```
+//! An animated prop has one `src/<name>_<sequence>.smd` per sequence instead of
+//! `_idle.smd`. A weapon has `models/<dir>/c_<name>.mdl` (viewmodel) and
+//! `w_<name>.mdl` (world model) with their sources, and `lua/weapons/<dir>_<name>.lua`.
+//!
 //! The folder can be dropped straight into `garrysmod/addons/`.
 
 use std::collections::HashMap;
@@ -21,9 +25,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail};
 
 use crate::compiler::{Studiomdl, ToolPaths};
-use crate::mesh::Mesh;
+use crate::mesh::{Links, Mesh};
+use crate::rig::{self, RIGHT_HAND};
+use crate::skeleton::{Animation, Bone, Skeleton};
 use crate::vtf::TextureQuality;
-use crate::{Logger, collision, import, qc, sanitize_name, smd, texcache, vmt, vtf};
+use crate::{Logger, collision, import, qc, sanitize_name, smd, swep, texcache, vmt, vtf};
 
 /// Triangle count above which we warn that the prop is heavy for GMod.
 const HIGH_POLY_WARNING: usize = 10_000;
@@ -146,13 +152,115 @@ pub struct ConvertOptions {
     /// linearly with mesh size, so several small meshes compile far quicker
     /// than one big one. Small models and bodygroups reduce the actual count.
     pub chunks: usize,
+    /// What to build: a prop, or a weapon (viewmodel, world model and Lua).
+    pub kind: ModelKind,
+    /// Settings for the model's animations. Animations not listed get
+    /// defaults guessed from their names (see [`default_animation`]).
+    pub animations: Vec<AnimationOptions>,
+    /// Frames per second animations are sampled and played at.
+    pub fps: f32,
+}
+
+/// What [`convert`] builds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ModelKind {
+    /// A prop: static, or animated if the file has an armature or animations.
+    #[default]
+    Prop,
+    /// A melee weapon held in the right hand: a `c_` viewmodel animated with the
+    /// player's own hands, a `w_` world model, and a SWEP script that uses them.
+    Weapon(WeaponOptions),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeaponOptions {
+    /// Name in the spawn menu; empty means the asset name.
+    pub print_name: String,
+    /// Spawn menu category.
+    pub category: String,
+    /// The player's third-person animation set (see [`swep::HOLD_TYPES`]).
+    pub hold_type: String,
+    pub damage: f32,
+    /// Reach in Source units.
+    pub range: f32,
+    /// Seconds from the start of a swing to the hit; `None` is 40% of the swing.
+    pub hit_delay: Option<f32>,
+    /// `SWEP.ViewModelFOV`: match the camera FOV you animated with.
+    pub view_fov: f32,
+    /// Arms whose rest pose the viewmodel's bones are matched to (`models/weapons/<arms>.mdl`).
+    pub arms: String,
+}
+
+impl Default for WeaponOptions {
+    fn default() -> Self {
+        Self {
+            print_name: String::new(),
+            category: "BMod".into(),
+            hold_type: "melee2".into(),
+            damage: 25.0,
+            range: 75.0,
+            hit_delay: None,
+            view_fov: rig::DEFAULT_VIEWMODEL_FOV,
+            arms: rig::DEFAULT_ARMS.into(),
+        }
+    }
+}
+
+/// Settings for one animation of the model file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationOptions {
+    /// Animation name as reported by [`inspect_model`].
+    pub source: String,
+    /// Sequence name in the model; empty means the animation's name.
+    pub sequence: String,
+    /// Activity, such as `ACT_VM_IDLE`, that weapon code plays it for.
+    pub activity: Option<String>,
+    pub looping: bool,
+    /// Leave the animation out.
+    pub skip: bool,
+}
+
+/// Settings guessed from an animation's name. A prop's animations loop (fans,
+/// idles). A weapon's "idle" loops, and "draw", "swing"/"attack", "hit" and
+/// "holster" get the matching viewmodel activity.
+pub fn default_animation(name: &str, weapon: bool) -> AnimationOptions {
+    let n = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+    let idle = has(&["idle"]);
+    let activity = if !weapon {
+        None
+    } else if idle {
+        Some("ACT_VM_IDLE")
+    } else if has(&["draw", "deploy", "equip"]) {
+        Some("ACT_VM_DRAW")
+    } else if has(&["holster"]) {
+        Some("ACT_VM_HOLSTER")
+    } else if has(&["hit"]) && !has(&["miss"]) {
+        Some("ACT_VM_HITCENTER")
+    } else if has(&["swing", "attack", "miss", "primary", "fire", "shoot", "slash", "smash", "strike"]) {
+        Some("ACT_VM_MISSCENTER")
+    } else {
+        None
+    };
+    AnimationOptions {
+        source: name.to_string(),
+        sequence: String::new(),
+        activity: activity.map(String::from),
+        looping: idle || !weapon,
+        skip: false,
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct ConvertOutput {
     pub dir: PathBuf,
+    /// The prop, or for a weapon its viewmodel.
     pub mdl: PathBuf,
     pub model_path: String,
+    /// A weapon's world model (`models/...`).
+    pub world_model: Option<String>,
+    /// A weapon's class, for `give` and the spawn menu.
+    pub weapon_class: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -168,19 +276,40 @@ pub struct ModelPart {
     pub triangles: usize,
 }
 
+/// An animation in the model file.
+#[derive(Clone, Debug)]
+pub struct AnimationInfo {
+    pub name: String,
+    pub frames: usize,
+    pub seconds: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelInfo {
     pub materials: Vec<MaterialSlot>,
     pub parts: Vec<ModelPart>,
     pub triangles: usize,
+    /// Bone names; empty for a static model.
+    pub bones: Vec<String>,
+    pub animations: Vec<AnimationInfo>,
+    /// Whether the model has the right-hand bone a weapon is held by.
+    pub has_right_hand: bool,
 }
 
-/// Loads a model just to report its material slots, for building the UI.
+/// Loads a model just to report its material slots, parts, bones and
+/// animations, for building the UI.
 pub fn inspect_model(path: &Path, log: Logger) -> Result<ModelInfo> {
-    let mesh = import::load_model(path, log)?;
+    let import::Scene { mesh, skeleton, animations } = import::load_scene(path, import::DEFAULT_FPS, log)?;
     let counts = mesh.material_triangle_counts();
     let part_counts = mesh.part_triangle_counts();
+    let bones: Vec<String> = skeleton.map(|s| s.bones.into_iter().map(|b| b.name).collect()).unwrap_or_default();
     Ok(ModelInfo {
+        has_right_hand: bones.iter().any(|b| b == RIGHT_HAND),
+        bones,
+        animations: animations
+            .iter()
+            .map(|a| AnimationInfo { name: a.name.clone(), frames: a.frames.len(), seconds: a.duration() })
+            .collect(),
         triangles: mesh.triangles.len(),
         materials: mesh
             .materials
@@ -275,6 +404,9 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
     if !(1..=MAX_CHUNKS).contains(&opts.chunks) {
         bail!("chunks must be between 1 and {MAX_CHUNKS}");
     }
+    if !(opts.fps.is_finite() && opts.fps > 0.0 && opts.fps <= MAX_FPS) {
+        bail!("frame rate must be between 0 and {MAX_FPS}");
+    }
     let model_dir = match sanitize_name(&opts.model_dir) {
         d if d.is_empty() => DEFAULT_MODEL_DIR.to_string(),
         d => d,
@@ -290,6 +422,10 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
             bail!("scroll speed and angle for '{}' must be numbers", m.slot);
         }
     }
+    let weapon = match &opts.kind {
+        ModelKind::Prop => None,
+        ModelKind::Weapon(w) => Some(check_weapon(w)?),
+    };
 
     // Fail fast on a missing toolchain before doing any work.
     let studiomdl = Studiomdl::locate_with(&opts.tools)?;
@@ -301,8 +437,14 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
 
     // --- Model ---
     log(&format!("loading model {}", opts.model.display()));
-    let mut mesh = import::load_model(&opts.model, log)?;
+    let import::Scene { mut mesh, mut skeleton, mut animations } = import::load_scene(&opts.model, opts.fps, log)?;
     mesh.scale(opts.scale);
+    if let Some(skel) = &mut skeleton {
+        skel.scale(opts.scale);
+    }
+    for anim in &mut animations {
+        anim.scale(opts.scale);
+    }
     let (min, max) = mesh.bounds();
     log(&format!(
         "{} triangles, {} material(s), size {:.1} x {:.1} x {:.1} units",
@@ -312,6 +454,9 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
         max[1] - min[1],
         max[2] - min[2]
     ));
+    if let Some(skel) = &skeleton {
+        log(&format!("{} bone(s), {} animation(s)", skel.bones.len(), animations.len()));
+    }
     if mesh.triangles.len() > HIGH_POLY_WARNING {
         log(&format!(
             "warning: {} triangles is a lot for a GMod prop; consider decimating below {HIGH_POLY_WARNING}",
@@ -345,7 +490,29 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
             log(&format!("warning: ignoring settings for unknown material '{}'", m.slot));
         }
     }
-    let bodies = plan_bodies(&mesh.parts, &opts.bodygroups, log)?;
+    if weapon.is_some() && !opts.bodygroups.is_empty() {
+        log("note: bodygroups are ignored for weapons");
+    }
+    let bodies = plan_bodies(&mesh.parts, if weapon.is_some() { &[] } else { &opts.bodygroups }, log)?;
+    let sequences = match &skeleton {
+        Some(_) => plan_sequences(&animations, &opts.animations, weapon.is_some(), log)?,
+        None => {
+            if !opts.animations.is_empty() {
+                log("warning: ignoring animation settings: the model has no animations");
+            }
+            Vec::new()
+        }
+    };
+    let held = match weapon {
+        Some(w) => {
+            let skel = skeleton.as_mut().context(
+                "a weapon needs an armature with the viewmodel arms' bones: start from BMod's rig (Export rig) \
+                 and parent the weapon to ValveBiped.Bip01_R_Hand",
+            )?;
+            Some(prepare_weapon(w, &mesh, skel, &mut animations, &opts.tools, log)?)
+        }
+        None => None,
+    };
 
     // --- Output folder ---
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
@@ -362,17 +529,55 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
         log("using fast texture compression");
     }
 
+    if let (Some(w), Some(held), Some(skel)) = (weapon, &held, &skeleton) {
+        let out = WeaponBuild {
+            name: &name,
+            model_dir: &model_dir,
+            mat_rel: &mat_rel,
+            mat_dir: &mat_dir,
+            src_dir: &src_dir,
+            surfaceprop: &surfaceprop,
+            mesh: &mesh,
+            skel,
+            animations: &animations,
+            sequences: &sequences,
+            slot_opts: &slot_opts,
+            textures: &texture_settings,
+        }
+        .write(w, held, opts, log)?;
+        let models = [(out.view_qc.as_path(), out.view_model.as_str()), (out.world_qc.as_path(), out.world_model.as_str())];
+        compile_all(&studiomdl, &dir, &models, opts.fast_compile, log)?;
+        finish_sources(opts, &src_dir)?;
+        log(&format!("done: models/{} and models/{}, weapon {}", out.view_model, out.world_model, out.class));
+        return Ok(ConvertOutput {
+            mdl: dir.join("models").join(&out.view_model),
+            model_path: format!("models/{}", out.view_model),
+            world_model: Some(format!("models/{}", out.world_model)),
+            weapon_class: Some(out.class),
+            dir,
+        });
+    }
+
     // --- Materials, geometry and collision ---
     // These don't depend on each other (only studiomdl needs them all), so the
     // textures and the collision model are built while the SMDs are written.
+    let reference = |m: &Mesh| match &skeleton {
+        Some(skel) => smd::skinned_reference(m, skel),
+        None => smd::reference(m),
+    };
     let phys_smd = format!("{name}_phys.smd");
     let idle_smd = format!("{name}_idle.smd");
     let part_smd = |p: u32| format!("{name}_part_{}.smd", mesh.parts[p as usize]);
     let (reference_smds, concave_pieces) = std::thread::scope(|s| -> Result<_> {
         let materials = s.spawn(|| write_materials(&mesh.materials, &slot_opts, &mat_dir, &mat_rel, &texture_settings, log));
-        let collision = s.spawn(|| write_collision(&mesh, &bodies, opts.collision, &src_dir.join(&phys_smd), log));
+        let collision = s.spawn(|| {
+            write_collision(&mesh, &bodies, opts.collision, skeleton.as_ref(), &src_dir.join(&phys_smd), log)
+        });
 
-        fs::write(src_dir.join(&idle_smd), smd::idle())?;
+        match &skeleton {
+            None => fs::write(src_dir.join(&idle_smd), smd::idle())?,
+            Some(skel) => write_sequences(&src_dir, &name, skel, &animations, &sequences, log)?,
+        }
         let subset;
         let base = if bodies.groups.is_empty() {
             Some(&mesh)
@@ -393,7 +598,7 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
             }
             for (i, chunk) in base.split(chunks).iter().enumerate() {
                 let file = if chunks == 1 { format!("{name}_ref.smd") } else { format!("{name}_ref{}.smd", i + 1) };
-                fs::write(src_dir.join(&file), smd::reference(chunk))?;
+                fs::write(src_dir.join(&file), reference(chunk))?;
                 reference_smds.push(file);
             }
         }
@@ -404,7 +609,7 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
                 .collect();
             log(&format!("bodygroup {group}: {}", labels.join(", ")));
             for &p in options.iter().flatten() {
-                fs::write(src_dir.join(part_smd(p)), smd::reference(&mesh.subset(&[p])))?;
+                fs::write(src_dir.join(part_smd(p)), reference(&mesh.subset(&[p])))?;
             }
         }
 
@@ -420,6 +625,11 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
         .zip(&part_smds)
         .map(|((group, _), smds)| qc::QcBodygroup { name: group, options: smds.iter().map(Option::as_deref).collect() })
         .collect();
+    let sequence_smds: Vec<String> = sequences.iter().map(|q| sequence_smd(&name, q)).collect();
+    let qc_sequences: Vec<qc::QcSequence> = match &skeleton {
+        None => vec![qc::QcSequence { name: "idle", smd: &idle_smd, fps: None, looping: false, activity: None }],
+        Some(_) => sequences.iter().zip(&sequence_smds).map(|(q, smd)| q.qc(smd, opts.fps)).collect(),
+    };
 
     let model_path = format!("{model_dir}/{name}.mdl");
     let qc_path = src_dir.join(format!("{name}.qc"));
@@ -431,35 +641,385 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
             reference_smds: &reference_smds,
             bodygroups: &qc_bodygroups,
             physics_smd: Some(&phys_smd),
-            sequences: &[qc::QcSequence { name: "idle", smd: &idle_smd, fps: None, looping: false, activity: None }],
+            sequences: &qc_sequences,
             surfaceprop: &surfaceprop,
             concave_pieces,
-            static_prop: true,
+            static_prop: skeleton.is_none(),
             bonemerge: &[],
         }),
     )?;
 
     // --- Compile ---
+    compile_all(&studiomdl, &dir, &[(qc_path.as_path(), model_path.as_str())], opts.fast_compile, log)?;
+    finish_sources(opts, &src_dir)?;
+    log(&format!("done: models/{model_path}"));
+    let mdl = dir.join("models").join(&model_path);
+    Ok(ConvertOutput { dir, mdl, model_path: format!("models/{model_path}"), world_model: None, weapon_class: None })
+}
+
+/// Highest frame rate accepted for sampling animations.
+const MAX_FPS: f32 = 120.0;
+
+/// Runs studiomdl on each QC and checks that its model (relative to `models/`) appeared.
+fn compile_all(studiomdl: &Studiomdl, dir: &Path, models: &[(&Path, &str)], fast_compile: bool, log: Logger) -> Result<()> {
     // A stub gameinfo.txt makes the output folder itself the "game" directory,
     // so studiomdl writes models/ here instead of into the GMod install.
     let gameinfo = dir.join("gameinfo.txt");
     fs::write(&gameinfo, GAMEINFO)?;
-    if opts.fast_compile {
+    if fast_compile {
         log("fast compile: skipping the DirectX 8 mesh");
     }
-    let result = studiomdl.compile(&dir, &qc_path, opts.fast_compile, log);
+    let result = models.iter().try_for_each(|(qc, _)| studiomdl.compile(dir, qc, fast_compile, log));
     let _ = fs::remove_file(&gameinfo);
     result?;
+    for (_, model_path) in models {
+        let mdl = dir.join("models").join(model_path);
+        if !mdl.is_file() {
+            bail!("studiomdl finished but {} was not created; see the log above", mdl.display());
+        }
+    }
+    Ok(())
+}
 
-    let mdl = dir.join("models").join(&model_path);
-    if !mdl.is_file() {
-        bail!("studiomdl finished but {} was not created; see the log above", mdl.display());
-    }
+fn finish_sources(opts: &ConvertOptions, src_dir: &Path) -> Result<()> {
     if !opts.keep_sources {
-        fs::remove_dir_all(&src_dir).with_context(|| format!("failed to remove {}", src_dir.display()))?;
+        fs::remove_dir_all(src_dir).with_context(|| format!("failed to remove {}", src_dir.display()))?;
     }
-    log(&format!("done: models/{model_path}"));
-    Ok(ConvertOutput { dir, mdl, model_path: format!("models/{model_path}") })
+    Ok(())
+}
+
+/// One `$sequence` to write: which animation (or the bind pose), and how it plays.
+#[derive(Clone, Debug, PartialEq)]
+struct PlannedSequence {
+    name: String,
+    /// Index into the scene's animations; `None` holds the bind pose.
+    animation: Option<usize>,
+    activity: Option<String>,
+    looping: bool,
+    /// Length in seconds.
+    seconds: f32,
+}
+
+impl PlannedSequence {
+    fn qc<'a>(&'a self, smd: &'a str, fps: f32) -> qc::QcSequence<'a> {
+        qc::QcSequence { name: &self.name, smd, fps: Some(fps), looping: self.looping, activity: self.activity.as_deref() }
+    }
+}
+
+fn sequence_smd(prefix: &str, seq: &PlannedSequence) -> String {
+    format!("{prefix}_{}.smd", seq.name)
+}
+
+/// Writes one SMD per planned sequence, named by [`sequence_smd`].
+fn write_sequences(
+    src_dir: &Path,
+    prefix: &str,
+    skel: &Skeleton,
+    animations: &[Animation],
+    sequences: &[PlannedSequence],
+    log: Logger,
+) -> Result<()> {
+    for seq in sequences {
+        let text = match seq.animation {
+            Some(a) => smd::animation(skel, &animations[a]),
+            None => smd::bind_pose(skel),
+        };
+        let what = seq.activity.as_deref().map(|a| format!(" as {a}")).unwrap_or_default();
+        log(&format!(
+            "sequence {}{what}: {:.2} s{}",
+            seq.name,
+            seq.seconds,
+            if seq.looping { ", looping" } else { "" }
+        ));
+        fs::write(src_dir.join(sequence_smd(prefix, seq)), text)?;
+    }
+    Ok(())
+}
+
+/// Turns the file's animations and the caller's settings into sequences. An
+/// idle comes first, since a model starts on its first sequence.
+fn plan_sequences(
+    animations: &[Animation],
+    requested: &[AnimationOptions],
+    weapon: bool,
+    log: Logger,
+) -> Result<Vec<PlannedSequence>> {
+    for r in requested {
+        if !animations.iter().any(|a| a.name == sanitize_name(&r.source)) {
+            log(&format!("warning: ignoring settings for unknown animation '{}'", r.source));
+        }
+    }
+    let mut out: Vec<PlannedSequence> = Vec::new();
+    for (i, anim) in animations.iter().enumerate() {
+        let opt = requested
+            .iter()
+            .find(|r| sanitize_name(&r.source) == anim.name)
+            .cloned()
+            .unwrap_or_else(|| default_animation(&anim.name, weapon));
+        if opt.skip {
+            continue;
+        }
+        let name = match sanitize_name(&opt.sequence) {
+            n if n.is_empty() => anim.name.clone(),
+            n => n,
+        };
+        if out.iter().any(|q| q.name == name) {
+            bail!("there are two sequences named '{name}'");
+        }
+        let activity = match opt.activity.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            None => None,
+            Some(a) => {
+                let a = a.to_ascii_uppercase();
+                if !(a.starts_with("ACT_") && a.len() > 4 && a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+                    bail!("'{a}' is not an activity name (they look like ACT_VM_IDLE)");
+                }
+                Some(a)
+            }
+        };
+        out.push(PlannedSequence { name, animation: Some(i), activity, looping: opt.looping, seconds: anim.duration() });
+    }
+    let is_idle = |q: &PlannedSequence| {
+        q.activity.as_deref().is_some_and(|a| a == "ACT_VM_IDLE" || a == "ACT_IDLE") || q.name.contains("idle")
+    };
+    if let Some(i) = out.iter().position(is_idle) {
+        let idle = out.remove(i);
+        out.insert(0, idle);
+    }
+    if out.is_empty() {
+        out.push(PlannedSequence {
+            name: "idle".into(),
+            animation: None,
+            activity: weapon.then(|| "ACT_VM_IDLE".to_string()),
+            looping: false,
+            seconds: 0.0,
+        });
+    }
+    Ok(out)
+}
+
+fn check_weapon(w: &WeaponOptions) -> Result<&WeaponOptions> {
+    if !swep::HOLD_TYPES.contains(&w.hold_type.as_str()) {
+        bail!("unknown hold type '{}' (choose one of: {})", w.hold_type, swep::HOLD_TYPES.join(", "));
+    }
+    if !(w.damage.is_finite() && w.damage >= 0.0) {
+        bail!("damage must be zero or more");
+    }
+    if !(w.range.is_finite() && w.range > 0.0) {
+        bail!("range must be a positive number");
+    }
+    if !(w.view_fov > 1.0 && w.view_fov < 179.0) {
+        bail!("viewmodel field of view must be between 1 and 179 degrees");
+    }
+    if w.hit_delay.is_some_and(|d| !(d.is_finite() && d >= 0.0)) {
+        bail!("hit delay must be zero or more seconds");
+    }
+    Ok(w)
+}
+
+/// What a weapon's models are built from, once its skeleton matches GMod's arms.
+struct HeldWeapon {
+    /// Bones the player's hands merge onto.
+    bonemerge: Vec<String>,
+    /// The parts held by the right hand, all on the hand bone.
+    world_mesh: Mesh,
+    world_skel: Skeleton,
+}
+
+/// Puts the skeleton on Valve's rest pose and builds the world model's mesh.
+fn prepare_weapon(
+    w: &WeaponOptions,
+    mesh: &Mesh,
+    skel: &mut Skeleton,
+    animations: &mut [Animation],
+    tools: &ToolPaths,
+    log: Logger,
+) -> Result<HeldWeapon> {
+    let hand = skel.find(RIGHT_HAND).with_context(|| {
+        format!("a weapon is held by the bone {RIGHT_HAND}, which the model doesn't have; start from BMod's rig (Export rig)")
+    })?;
+    let bonemerge = match rig::arms_rest(tools, &w.arms) {
+        Ok(rest) => {
+            let matched = skel.retarget_rest(animations, &rest);
+            log(&format!("matched {} bone(s) to the rest pose of Garry's Mod's {}", matched.len(), w.arms));
+            matched
+        }
+        Err(e) => {
+            log(&format!(
+                "warning: could not read Garry's Mod's {} ({e:#}); using the bones as exported, so the hands may look twisted",
+                w.arms
+            ));
+            skel.bones.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("ValveBiped.")).collect()
+        }
+    };
+
+    // World model: everything that moves with the right hand, held rigidly by it.
+    let mut world_mesh = Mesh { materials: mesh.materials.clone(), parts: mesh.parts.clone(), ..Default::default() };
+    let mut left_out = std::collections::BTreeSet::new();
+    for ((tri, &m), &p) in mesh.triangles.iter().zip(&mesh.tri_material).zip(&mesh.tri_part) {
+        let held = tri.iter().all(|v| v.links.iter().all(|(b, _)| skel.is_under(b as usize, hand)));
+        if held {
+            world_mesh.push(tri.map(|v| crate::mesh::Vertex { links: Links::single(0), ..v }), m, p);
+        } else {
+            left_out.insert(mesh.parts[p as usize].as_str());
+        }
+    }
+    if world_mesh.triangles.is_empty() {
+        bail!("nothing in the model is attached to {RIGHT_HAND}; parent the weapon to that bone (or weight it to it)");
+    }
+    if !left_out.is_empty() {
+        log(&format!(
+            "note: the world model leaves out what isn't held by the right hand: {}",
+            left_out.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let world_skel = Skeleton { bones: vec![Bone { name: RIGHT_HAND.into(), parent: None, bind: skel.bones[hand].bind }] };
+    Ok(HeldWeapon { bonemerge, world_mesh, world_skel })
+}
+
+/// Everything shared by a weapon's two models.
+struct WeaponBuild<'a> {
+    name: &'a str,
+    model_dir: &'a str,
+    mat_rel: &'a str,
+    mat_dir: &'a Path,
+    src_dir: &'a Path,
+    surfaceprop: &'a str,
+    mesh: &'a Mesh,
+    skel: &'a Skeleton,
+    animations: &'a [Animation],
+    sequences: &'a [PlannedSequence],
+    slot_opts: &'a [&'a MaterialOptions],
+    textures: &'a TextureSettings<'a>,
+}
+
+struct WeaponFiles {
+    view_qc: PathBuf,
+    world_qc: PathBuf,
+    /// Relative to `models/`.
+    view_model: String,
+    world_model: String,
+    class: String,
+}
+
+impl WeaponBuild<'_> {
+    /// Writes materials, SMDs, QCs and the SWEP script.
+    fn write(&self, w: &WeaponOptions, held: &HeldWeapon, opts: &ConvertOptions, log: Logger) -> Result<WeaponFiles> {
+        let (name, src) = (self.name, self.src_dir);
+        let view = format!("c_{name}");
+        let world = format!("w_{name}");
+        let world_phys = format!("{world}_phys.smd");
+        let no_groups = BodyLayout { base: (0..self.mesh.parts.len() as u32).collect(), groups: Vec::new() };
+
+        let concave_pieces = std::thread::scope(|s| -> Result<_> {
+            let materials = s.spawn(|| write_materials(&self.mesh.materials, self.slot_opts, self.mat_dir, self.mat_rel, self.textures, log));
+            let collision = s.spawn(|| {
+                write_collision(&held.world_mesh, &no_groups, opts.collision, Some(&held.world_skel), &src.join(&world_phys), log)
+            });
+            fs::write(src.join(format!("{view}_ref.smd")), smd::skinned_reference(self.mesh, self.skel))?;
+            write_sequences(src, &view, self.skel, self.animations, self.sequences, log)?;
+            fs::write(src.join(format!("{world}_ref.smd")), smd::skinned_reference(&held.world_mesh, &held.world_skel))?;
+            fs::write(src.join(format!("{world}_idle.smd")), smd::bind_pose(&held.world_skel))?;
+            join(materials)?;
+            join(collision)
+        })?;
+
+        let cdmaterials = format!("{}/", self.mat_rel);
+        let view_model = format!("{}/{view}.mdl", self.model_dir);
+        let world_model = format!("{}/{world}.mdl", self.model_dir);
+        let smds: Vec<String> = self.sequences.iter().map(|q| sequence_smd(&view, q)).collect();
+        let qc_sequences: Vec<qc::QcSequence> = self.sequences.iter().zip(&smds).map(|(q, smd)| q.qc(smd, opts.fps)).collect();
+        let bonemerge: Vec<&str> = held.bonemerge.iter().map(String::as_str).collect();
+        let view_qc = src.join(format!("{view}.qc"));
+        fs::write(
+            &view_qc,
+            qc::generate(&qc::QcParams {
+                model_path: &view_model,
+                cdmaterials: &cdmaterials,
+                reference_smds: &[&format!("{view}_ref.smd")],
+                bodygroups: &[],
+                physics_smd: None,
+                sequences: &qc_sequences,
+                surfaceprop: self.surfaceprop,
+                concave_pieces: None,
+                static_prop: false,
+                bonemerge: &bonemerge,
+            }),
+        )?;
+        let world_idle = format!("{world}_idle.smd");
+        let world_qc = src.join(format!("{world}.qc"));
+        fs::write(
+            &world_qc,
+            qc::generate(&qc::QcParams {
+                model_path: &world_model,
+                cdmaterials: &cdmaterials,
+                reference_smds: &[&format!("{world}_ref.smd")],
+                bodygroups: &[],
+                physics_smd: Some(&world_phys),
+                sequences: &[qc::QcSequence { name: "idle", smd: &world_idle, fps: None, looping: false, activity: None }],
+                surfaceprop: self.surfaceprop,
+                concave_pieces,
+                static_prop: false,
+                bonemerge: &[],
+            }),
+        )?;
+
+        // --- SWEP ---
+        let act = |a: &str| self.sequences.iter().find(|q| q.activity.as_deref() == Some(a));
+        let swing = act("ACT_VM_MISSCENTER");
+        if swing.is_none() {
+            log("warning: no swing animation (name one \"swing\" or \"attack\", or give one the activity ACT_VM_MISSCENTER)");
+        }
+        let swing_delay = swing.map_or(DEFAULT_SWING_SECONDS, |q| q.seconds.max(MIN_SWING_SECONDS));
+        let hit_delay = w.hit_delay.unwrap_or(swing_delay * 0.4).min(swing_delay);
+        let class = format!("{}_{name}", self.model_dir);
+        let print_name = match w.print_name.trim() {
+            "" => title_case(name),
+            n => n.to_string(),
+        };
+        let lua_dir = src.parent().unwrap().join("lua/weapons");
+        fs::create_dir_all(&lua_dir)?;
+        fs::write(
+            lua_dir.join(format!("{class}.lua")),
+            swep::generate(&swep::SwepParams {
+                class: &class,
+                print_name: &print_name,
+                category: &w.category,
+                view_model: &format!("models/{view_model}"),
+                world_model: &format!("models/{world_model}"),
+                hold_type: &w.hold_type,
+                view_fov: w.view_fov,
+                damage: w.damage,
+                range: w.range,
+                swing_delay,
+                hit_delay,
+                has_draw: act("ACT_VM_DRAW").is_some(),
+                has_idle: act("ACT_VM_IDLE").is_some(),
+                has_hit: act("ACT_VM_HITCENTER").is_some(),
+            }),
+        )?;
+        log(&format!(
+            "weapon {class} (\"{print_name}\"): hold type {}, swing every {swing_delay:.2} s, hit after {hit_delay:.2} s",
+            w.hold_type
+        ));
+        Ok(WeaponFiles { view_qc, world_qc, view_model, world_model, class })
+    }
+}
+
+/// Swing length used when the weapon has no swing animation.
+const DEFAULT_SWING_SECONDS: f32 = 0.8;
+/// Shortest time between swings, whatever the animation's length.
+const MIN_SWING_SECONDS: f32 = 0.1;
+
+/// `sledge_hammer` -> `Sledge Hammer`, for the spawn menu.
+fn title_case(name: &str) -> String {
+    name.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// How many chunks to split `triangles` of always-visible geometry into: at most
@@ -549,13 +1109,19 @@ fn write_materials(
 }
 
 /// Writes the physics SMD. Returns the number of convex pieces for a concave model.
+/// With a skeleton, the collision model follows its first bone.
 fn write_collision(
     mesh: &Mesh,
     bodies: &BodyLayout,
     mode: CollisionMode,
+    skeleton: Option<&Skeleton>,
     path: &Path,
     log: Logger,
 ) -> Result<Option<usize>> {
+    let physics = |pieces: &[Vec<collision::Triangle>]| match skeleton {
+        Some(skel) => smd::skinned_physics(pieces, skel, 0),
+        None => smd::physics(pieces),
+    };
     // Collision can't change with bodygroups; it follows what the prop spawns with.
     let solid = match bodies.default_visible() {
         _ if bodies.groups.is_empty() => None,
@@ -570,7 +1136,7 @@ fn write_collision(
         CollisionMode::Convex => {
             let hull = collision::convex_hull(solid);
             log(&format!("collision: convex hull with {} faces", hull.len()));
-            fs::write(path, smd::physics(&[hull]))?;
+            fs::write(path, physics(&[hull]))?;
             None
         }
         CollisionMode::Concave => {
@@ -578,7 +1144,7 @@ fn write_collision(
             let pieces = collision::convex_decomposition(solid);
             let faces: usize = pieces.iter().map(Vec::len).sum();
             log(&format!("collision: {} convex piece(s), {faces} faces", pieces.len()));
-            fs::write(path, smd::physics(&pieces))?;
+            fs::write(path, physics(&pieces))?;
             Some(pieces.len())
         }
     })
@@ -687,6 +1253,100 @@ mod tests {
             }
         );
         assert_eq!(layout.default_visible(), [0, 1]);
+    }
+
+    fn anim(name: &str, frames: usize) -> Animation {
+        Animation { name: name.into(), fps: 30.0, frames: vec![Vec::new(); frames] }
+    }
+
+    #[test]
+    fn guesses_activities_from_names() {
+        let act = |n: &str| default_animation(n, true).activity;
+        assert_eq!(act("idle").as_deref(), Some("ACT_VM_IDLE"));
+        assert_eq!(act("draw").as_deref(), Some("ACT_VM_DRAW"));
+        assert_eq!(act("swing_01").as_deref(), Some("ACT_VM_MISSCENTER"));
+        assert_eq!(act("hit").as_deref(), Some("ACT_VM_HITCENTER"));
+        assert_eq!(act("miss_hit").as_deref(), Some("ACT_VM_MISSCENTER"));
+        assert_eq!(act("holster").as_deref(), Some("ACT_VM_HOLSTER"));
+        assert_eq!(act("wave"), None);
+        assert!(default_animation("idle", true).looping && !default_animation("swing", true).looping);
+        assert_eq!(default_animation("idle", false).activity, None, "props have no activities");
+        assert!(default_animation("spin", false).looping, "props loop");
+    }
+
+    #[test]
+    fn plans_sequences_idle_first() {
+        let anims = [anim("draw", 16), anim("swing", 13), anim("idle", 31), anim("pose", 1)];
+        let req = [
+            AnimationOptions { source: "Swing".into(), sequence: "Big Swing".into(), activity: Some("act_vm_hitcenter".into()), looping: false, skip: false },
+            AnimationOptions { skip: true, ..default_animation("pose", true) },
+        ];
+        let plan = plan_sequences(&anims, &req, true, &|_| {}).unwrap();
+        let summary: Vec<(&str, Option<&str>, bool)> = plan.iter().map(|q| (q.name.as_str(), q.activity.as_deref(), q.looping)).collect();
+        assert_eq!(
+            summary,
+            [("idle", Some("ACT_VM_IDLE"), true), ("draw", Some("ACT_VM_DRAW"), false), ("big_swing", Some("ACT_VM_HITCENTER"), false)]
+        );
+        assert_eq!(plan[0].animation, Some(2));
+        assert!((plan[2].seconds - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plans_bind_pose_without_animations() {
+        let plan = plan_sequences(&[], &[], true, &|_| {}).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!((plan[0].name.as_str(), plan[0].animation, plan[0].activity.as_deref()), ("idle", None, Some("ACT_VM_IDLE")));
+    }
+
+    #[test]
+    fn rejects_bad_sequences() {
+        let anims = [anim("a", 2), anim("b", 2)];
+        let opt = |src: &str, seq: &str, act: Option<&str>| AnimationOptions {
+            source: src.into(),
+            sequence: seq.into(),
+            activity: act.map(String::from),
+            looping: false,
+            skip: false,
+        };
+        let err = |req: &[AnimationOptions]| plan_sequences(&anims, req, false, &|_| {}).unwrap_err().to_string();
+        assert!(err(&[opt("b", "a", None)]).contains("two sequences"));
+        assert!(err(&[opt("a", "", Some("idle"))]).contains("not an activity"));
+        assert!(err(&[opt("a", "", Some("ACT_VM IDLE"))]).contains("not an activity"));
+    }
+
+    #[test]
+    fn weapon_from_fixture_without_gmod() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hammer_rig.glb");
+        let import::Scene { mesh, skeleton, mut animations } = import::load_scene(&path, 30.0, &|_| {}).unwrap();
+        let mut skel = skeleton.unwrap();
+        let before = skel.clone();
+        let tools = ToolPaths { gmod: Some("/nonexistent".into()), ..Default::default() };
+        let logged = std::sync::Mutex::new(Vec::new());
+        let log = |l: &str| logged.lock().unwrap().push(l.to_string());
+        let held = prepare_weapon(&WeaponOptions::default(), &mesh, &mut skel, &mut animations, &tools, &log).unwrap();
+        assert!(logged.lock().unwrap().iter().any(|l| l.contains("may look twisted")));
+        assert_eq!(skel, before, "no retargeting without GMod");
+        assert_eq!(held.bonemerge, ["ValveBiped.Bip01_R_Forearm", "ValveBiped.Bip01_R_Hand", "ValveBiped.Bip01_R_Finger0"]);
+        // Only the hammer head hangs entirely from the hand; the sleeve also follows the forearm.
+        assert_eq!(held.world_mesh.triangles.len(), 12);
+        assert!(held.world_mesh.triangles.iter().flatten().all(|v| v.links == Links::single(0)));
+        assert!(logged.lock().unwrap().iter().any(|l| l.contains("leaves out") && l.contains("sleeve")));
+        assert_eq!(held.world_skel.bones[0].name, RIGHT_HAND);
+        assert_eq!(held.world_skel.bones[0].bind, skel.bones[1].bind);
+    }
+
+    #[test]
+    fn weapon_needs_right_hand() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fan.glb");
+        let import::Scene { mesh, skeleton, mut animations } = import::load_scene(&path, 30.0, &|_| {}).unwrap();
+        let tools = ToolPaths { gmod: Some("/nonexistent".into()), ..Default::default() };
+        let err = prepare_weapon(&WeaponOptions::default(), &mesh, &mut skeleton.unwrap(), &mut animations, &tools, &|_| {});
+        assert!(err.err().unwrap().to_string().contains(RIGHT_HAND));
+    }
+
+    #[test]
+    fn titles() {
+        assert_eq!(title_case("sledge_hammer_2"), "Sledge Hammer 2");
     }
 
     #[test]

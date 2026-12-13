@@ -171,6 +171,9 @@ fn run() -> anyhow::Result<()> {
         texture_cache: use_cache.then(texcache::default_dir).flatten(),
         fast_compile,
         chunks,
+        kind: Default::default(),
+        animations: Vec::new(),
+        fps: bmod_core::import::DEFAULT_FPS,
     };
     let out = convert(&opts, &|line| println!("{line}"))?;
     println!("output: {}", out.dir.display());

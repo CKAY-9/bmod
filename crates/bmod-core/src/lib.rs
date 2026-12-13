@@ -1,7 +1,8 @@
 //! BMod conversion pipeline.
 //!
 //! Takes a modern model file (glTF/GLB/OBJ) plus an unwrapped texture and
-//! produces a Garry's Mod static prop: `.mdl` (via studiomdl) and `.vtf`/`.vmt`.
+//! produces a Garry's Mod prop (static or animated) or melee weapon: `.mdl`
+//! files (via studiomdl), `.vtf`/`.vmt` materials and, for weapons, a SWEP script.
 
 pub mod collision;
 pub mod compiler;
@@ -12,6 +13,7 @@ pub mod qc;
 pub mod rig;
 pub mod skeleton;
 pub mod smd;
+pub mod swep;
 pub mod texcache;
 pub mod valve;
 pub mod vmt;
@@ -20,8 +22,8 @@ pub mod vtf;
 pub use compiler::{Build as StudiomdlBuild, ToolPaths};
 pub use vtf::TextureQuality;
 pub use convert::{
-    AlphaMode, Blank, Bodygroup, CollisionMode, ConvertOptions, ConvertOutput, MaterialOptions, ModelInfo, ModelPart, Scroll,
-    convert, inspect_model,
+    AlphaMode, AnimationInfo, AnimationOptions, Blank, Bodygroup, CollisionMode, ConvertOptions, ConvertOutput, MaterialOptions,
+    ModelInfo, ModelKind, ModelPart, Scroll, WeaponOptions, convert, default_animation, inspect_model,
 };
 
 /// Receives human-readable progress lines during a conversion.
