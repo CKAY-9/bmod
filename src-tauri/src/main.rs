@@ -6,8 +6,8 @@ use std::sync::Mutex;
 
 use bmod_core::compiler::{Detected, Runner, Studiomdl};
 use bmod_core::{
-    AlphaMode, Blank, Bodygroup, CollisionMode, ConvertOptions, MaterialOptions, Scroll, StudiomdlBuild, TextureQuality,
-    ToolPaths,
+    AlphaMode, AnimationOptions, Blank, Bodygroup, CollisionMode, ConvertOptions, MaterialOptions, ModelKind, Scroll,
+    StudiomdlBuild, TextureQuality, ToolPaths, WeaponOptions,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -38,6 +38,8 @@ struct Settings {
     compile_chunks: usize,
     studiomdl_path: String,
     wine_path: String,
+    /// Garry's Mod's folder (the one holding `garrysmod/`), for weapons and the rig.
+    gmod_path: String,
 }
 
 impl Default for Settings {
@@ -55,6 +57,7 @@ impl Default for Settings {
             compile_chunks: bmod_core::convert::DEFAULT_CHUNKS,
             studiomdl_path: String::new(),
             wine_path: String::new(),
+            gmod_path: String::new(),
         }
     }
 }
@@ -70,12 +73,12 @@ impl Settings {
     fn tools(&self) -> ToolPaths {
         let path = |s: &str| (!s.is_empty()).then(|| PathBuf::from(s));
         let build = if self.studiomdl_build == "32" { StudiomdlBuild::X86 } else { StudiomdlBuild::X64 };
-        ToolPaths { studiomdl: path(&self.studiomdl_path), wine: path(&self.wine_path), build, gmod: None }
+        ToolPaths { studiomdl: path(&self.studiomdl_path), wine: path(&self.wine_path), build, gmod: path(&self.gmod_path) }
     }
 
     /// Trims and checks user input, returning a message for the first problem.
     fn normalized(mut self) -> Result<Self, String> {
-        for s in [&mut self.output_dir, &mut self.studiomdl_path, &mut self.wine_path] {
+        for s in [&mut self.output_dir, &mut self.studiomdl_path, &mut self.wine_path, &mut self.gmod_path] {
             *s = s.trim().to_string();
         }
         self.model_dir = match bmod_core::sanitize_name(&self.model_dir) {
@@ -101,6 +104,9 @@ impl Settings {
             if !path.is_empty() && !Path::new(path).is_file() {
                 return Err(format!("{label} was not found at {path}"));
             }
+        }
+        if !self.gmod_path.is_empty() && !Path::new(&self.gmod_path).join("garrysmod").is_dir() {
+            return Err(format!("{} is not Garry's Mod's folder (it has no garrysmod folder)", self.gmod_path));
         }
         Ok(self)
     }
@@ -145,6 +151,21 @@ struct Environment {
     model_extensions: &'static [&'static str],
     texture_extensions: &'static [&'static str],
     default_scale: f32,
+    /// Garry's Mod's folder, if found; weapons and the rig need it.
+    gmod: Option<String>,
+    hold_types: &'static [&'static str],
+    /// Defaults for a weapon's settings.
+    weapon: WeaponDefaults,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WeaponDefaults {
+    category: String,
+    hold_type: String,
+    damage: f32,
+    range: f32,
+    view_fov: f32,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +194,29 @@ struct BodygroupRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct AnimationRequest {
+    source: String,
+    sequence: String,
+    activity: String,
+    looping: bool,
+    skip: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WeaponRequest {
+    print_name: String,
+    category: String,
+    hold_type: String,
+    damage: f32,
+    range: f32,
+    /// `None` times the hit at 40% of the swing.
+    hit_delay: Option<f32>,
+    view_fov: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ConvertRequest {
     model: PathBuf,
     materials: Vec<MaterialRequest>,
@@ -183,6 +227,11 @@ struct ConvertRequest {
     concave: bool,
     #[serde(default)]
     bodygroups: Vec<BodygroupRequest>,
+    #[serde(default)]
+    animations: Vec<AnimationRequest>,
+    /// Present to make a weapon instead of a prop.
+    #[serde(default)]
+    weapon: Option<WeaponRequest>,
 }
 
 #[derive(Serialize)]
@@ -192,11 +241,36 @@ struct MaterialSlotInfo {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ModelInfo {
     materials: Vec<MaterialSlotInfo>,
     /// Same shape as a material slot: name and triangle count.
     parts: Vec<MaterialSlotInfo>,
     triangles: usize,
+    bones: usize,
+    /// Whether it has the bone a weapon is held by.
+    has_right_hand: bool,
+    animations: Vec<AnimationInfo>,
+}
+
+/// Settings an animation gets unless changed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnimationGuess {
+    activity: String,
+    looping: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnimationInfo {
+    name: String,
+    frames: usize,
+    seconds: f32,
+    /// As a prop's sequence.
+    prop: AnimationGuess,
+    /// As a weapon's sequence.
+    weapon: AnimationGuess,
 }
 
 #[derive(Serialize)]
@@ -204,6 +278,16 @@ struct ModelInfo {
 struct ConvertResult {
     dir: String,
     model_path: String,
+    world_model: Option<String>,
+    weapon_class: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RigResult {
+    path: String,
+    bones: usize,
+    triangles: usize,
 }
 
 /// The working directory, unless it is the filesystem root (as when launched
@@ -244,6 +328,12 @@ fn environment(state: State<AppState>) -> Environment {
         model_extensions: bmod_core::MODEL_EXTENSIONS,
         texture_extensions: bmod_core::TEXTURE_EXTENSIONS,
         default_scale: bmod_core::convert::DEFAULT_SCALE,
+        gmod: bmod_core::compiler::gmod_root(&settings.tools()).ok().map(|p| p.display().to_string()),
+        hold_types: bmod_core::swep::HOLD_TYPES,
+        weapon: {
+            let w = WeaponOptions::default();
+            WeaponDefaults { category: w.category, hold_type: w.hold_type, damage: w.damage, range: w.range, view_fov: w.view_fov }
+        },
     }
 }
 
@@ -265,6 +355,19 @@ async fn inspect_model(app: AppHandle, path: PathBuf) -> Result<ModelInfo, Strin
                     .parts
                     .into_iter()
                     .map(|p| MaterialSlotInfo { name: p.name, triangles: p.triangles })
+                    .collect(),
+                bones: info.bones.len(),
+                has_right_hand: info.has_right_hand,
+                animations: info
+                    .animations
+                    .into_iter()
+                    .map(|a| {
+                        let guess = |weapon| {
+                            let g = bmod_core::default_animation(&a.name, weapon);
+                            AnimationGuess { activity: g.activity.unwrap_or_default(), looping: g.looping }
+                        };
+                        AnimationInfo { prop: guess(false), weapon: guess(true), name: a.name, frames: a.frames, seconds: a.seconds }
+                    })
                     .collect(),
             })
             .map_err(|e| format!("{e:#}"))
@@ -337,8 +440,30 @@ async fn convert(app: AppHandle, state: State<'_, AppState>, req: ConvertRequest
         texture_cache: bmod_core::texcache::default_dir(),
         fast_compile: settings.fast_compile,
         chunks: settings.compile_chunks,
-        kind: Default::default(),
-        animations: Vec::new(),
+        kind: match req.weapon {
+            None => ModelKind::Prop,
+            Some(w) => ModelKind::Weapon(WeaponOptions {
+                print_name: w.print_name.trim().to_string(),
+                category: w.category.trim().to_string(),
+                hold_type: w.hold_type,
+                damage: w.damage,
+                range: w.range,
+                hit_delay: w.hit_delay,
+                view_fov: w.view_fov,
+                ..Default::default()
+            }),
+        },
+        animations: req
+            .animations
+            .into_iter()
+            .map(|a| AnimationOptions {
+                source: a.source,
+                sequence: a.sequence.trim().to_string(),
+                activity: Some(a.activity.trim().to_string()).filter(|a| !a.is_empty()),
+                looping: a.looping,
+                skip: a.skip,
+            })
+            .collect(),
         fps: bmod_core::import::DEFAULT_FPS,
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -346,11 +471,36 @@ async fn convert(app: AppHandle, state: State<'_, AppState>, req: ConvertRequest
             let _ = app.emit(LOG_EVENT, line);
         };
         bmod_core::convert(&opts, &log)
-            .map(|out| ConvertResult { dir: out.dir.display().to_string(), model_path: out.model_path })
+            .map(|out| ConvertResult {
+                dir: out.dir.display().to_string(),
+                model_path: out.model_path,
+                world_model: out.world_model,
+                weapon_class: out.weapon_class,
+            })
             .map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| format!("conversion task crashed: {e}"))?
+}
+
+/// Writes Garry's Mod's viewmodel arms to `path` as a glTF rig to animate a weapon with.
+#[tauri::command]
+async fn export_rig(app: AppHandle, state: State<'_, AppState>, path: PathBuf) -> Result<RigResult, String> {
+    let tools = state.settings().tools();
+    let path = match path.extension() {
+        Some(_) => path,
+        None => path.with_extension("glb"),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let log = |line: &str| {
+            let _ = app.emit(LOG_EVENT, line);
+        };
+        bmod_core::rig::export_rig(&tools, &Default::default(), &path, &log)
+            .map(|s| RigResult { path: path.display().to_string(), bones: s.bones, triangles: s.triangles })
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("rig export crashed: {e}"))?
 }
 
 /// Where encoded textures are cached and how much is in there.
@@ -423,6 +573,7 @@ fn main() {
             environment,
             inspect_model,
             convert,
+            export_rig,
             open_folder,
             get_settings,
             save_settings,
@@ -465,6 +616,33 @@ mod tests {
         assert!(bad(Settings { output_dir: "relative/dir".into(), ..Default::default() }).contains("full path"));
         assert!(bad(Settings { default_scale: 0.0, ..Default::default() }).contains("scale"));
         assert!(bad(Settings { studiomdl_path: "/no/such/studiomdl.exe".into(), ..Default::default() }).contains("not found"));
+        assert!(bad(Settings { gmod_path: "/no/such/GarrysMod".into(), ..Default::default() }).contains("garrysmod folder"));
+    }
+
+    /// The request ui/main.js sends for a weapon (captured from the UI).
+    #[test]
+    fn reads_weapon_request() {
+        let req: ConvertRequest = serde_json::from_str(
+            r#"{"model": "/m/sledge.glb", "materials": [{"slot": "handle", "texture": "/m/wood.png", "alpha": "opaque",
+                "doubleSided": false, "scroll": null}], "name": "sledge", "scale": 39.37, "surfaceprop": "default",
+                "concave": false, "bodygroups": [],
+                "animations": [{"source": "draw", "sequence": "", "activity": "ACT_VM_DRAW", "looping": false, "skip": true},
+                               {"source": "idle", "sequence": "", "activity": "ACT_VM_IDLE", "looping": true, "skip": false}],
+                "weapon": {"printName": "Sledgehammer", "category": "BMod", "holdType": "melee2", "damage": 40,
+                           "range": 75, "hitDelay": null, "viewFov": 54}}"#,
+        )
+        .unwrap();
+        assert_eq!(req.animations.len(), 2);
+        assert!(req.animations[0].skip && req.animations[1].looping);
+        let w = req.weapon.unwrap();
+        assert_eq!((w.hold_type.as_str(), w.damage, w.hit_delay), ("melee2", 40.0, None));
+
+        // A prop request from before weapons existed still reads.
+        let old: ConvertRequest = serde_json::from_str(
+            r#"{"model": "/m/cup.glb", "materials": [], "name": "cup", "scale": 39.37, "surfaceprop": "default"}"#,
+        )
+        .unwrap();
+        assert!(old.weapon.is_none() && old.animations.is_empty());
     }
 
     #[test]

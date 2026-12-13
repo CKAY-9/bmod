@@ -1,6 +1,6 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
-const { open } = window.__TAURI__.dialog;
+const { open, save } = window.__TAURI__.dialog;
 const { getCurrentWebview } = window.__TAURI__.webview;
 
 const $ = (id) => document.getElementById(id);
@@ -22,6 +22,14 @@ const state = {
   partGroups: new Map(),
   /** "When spawned" choice per bodygroup, by group name: "last" | "first" | "none". */
   groupBlank: new Map(),
+  /** Bones and right-hand bone of the loaded model: { bones, hasRightHand } */
+  modelInfo: null,
+  /** Animations of the loaded model: { name, frames, seconds, prop, weapon, el, edited } */
+  anims: [],
+  /** Per-animation settings remembered by name, like `remembered` for slots. */
+  rememberedAnims: new Map(),
+  /** Whether the user picked Prop/Weapon themselves (otherwise it follows the model). */
+  kindTouched: false,
   /** Textures dropped before a model was loaded. */
   pendingTextures: [],
   loadingModel: false,
@@ -37,18 +45,38 @@ const busy = () => state.running || state.loadingModel;
 /** Mirrors bmod_core::sanitize_name. */
 const sanitize = (s) => s.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 
+const isWeapon = () => $("kind").value === "weapon";
+/** Why the loaded model can't become a weapon, if it can't. */
+function weaponProblem() {
+  if (!isWeapon() || !state.model || !state.modelInfo) return null;
+  if (!state.modelInfo.hasRightHand) {
+    return "This model has no ValveBiped.Bip01_R_Hand bone to hold the weapon by. Start from the exported rig and parent the weapon to that bone.";
+  }
+  return null;
+}
+
 function refresh() {
+  const problem = weaponProblem();
   const ready =
     state.env && !state.env.problem &&
     state.model && state.slots.length > 0 &&
-    state.slots.every((s) => s.texture);
+    state.slots.every((s) => s.texture) && !problem;
   $("convert").disabled = !ready || busy();
   $("convert").textContent = state.running ? "Converting…" : "Convert";
+  $("export-rig").disabled = busy();
   const missing = state.slots.filter((s) => !s.texture).length;
   $("output-hint").textContent =
     state.model && missing
       ? `${missing} material${missing > 1 ? "s" : ""} still need${missing > 1 ? "" : "s"} a texture`
+      : problem ? "The model can't be a weapon yet (see Weapon)"
       : state.env ? `Output goes to ${state.env.outputRoot}` : "";
+  const notes = [problem];
+  if (isWeapon() && state.env && !state.env.gmod) {
+    notes.push("Garry's Mod wasn't found, so the rig can't be exported and the hands may come out twisted. Set its folder in Settings → Tools.");
+  }
+  const status = $("weapon-status");
+  status.textContent = notes.filter(Boolean).join(" ");
+  status.hidden = !status.textContent;
 }
 
 function log(line) {
@@ -232,6 +260,67 @@ function renderParts(parts) {
   renderGroups();
 }
 
+// ---------- Animations ----------
+
+function readAnim(anim) {
+  const q = (sel) => anim.el.querySelector(sel);
+  return {
+    include: q(".anim-include").checked,
+    sequence: q(".anim-seq").value,
+    activity: q(".anim-act").value,
+    looping: q(".anim-loop").checked,
+    edited: { ...anim.edited },
+  };
+}
+
+/** Puts the guessed activity and looping (for the current type) on rows the user hasn't changed. */
+function applyAnimDefaults() {
+  for (const anim of state.anims) {
+    const guess = isWeapon() ? anim.weapon : anim.prop;
+    if (!anim.edited.activity) anim.el.querySelector(".anim-act").value = guess.activity;
+    if (!anim.edited.looping) anim.el.querySelector(".anim-loop").checked = guess.looping;
+  }
+}
+
+function renderAnims(animations) {
+  for (const a of state.anims) state.rememberedAnims.set(a.name, readAnim(a));
+  const list = $("anims");
+  list.textContent = "";
+  state.anims = animations.map((a) => {
+    const el = $("anim-template").content.firstElementChild.cloneNode(true);
+    const anim = { ...a, el, edited: { activity: false, looping: false } };
+    const q = (sel) => el.querySelector(sel);
+    q(".anim-name").textContent = a.name;
+    q(".anim-length").textContent = a.frames === 1 ? "held pose" : `${a.seconds.toFixed(2)} s · ${a.frames} frames`;
+    q(".anim-seq").placeholder = a.name;
+    q(".anim-include").addEventListener("change", (e) => el.classList.toggle("skipped", !e.target.checked));
+    q(".anim-act").addEventListener("input", () => (anim.edited.activity = true));
+    q(".anim-loop").addEventListener("change", () => (anim.edited.looping = true));
+    const prev = state.rememberedAnims.get(a.name);
+    if (prev) {
+      q(".anim-include").checked = prev.include;
+      q(".anim-seq").value = prev.sequence;
+      anim.edited = prev.edited;
+      if (prev.edited.activity) q(".anim-act").value = prev.activity;
+      if (prev.edited.looping) q(".anim-loop").checked = prev.looping;
+    }
+    el.classList.toggle("skipped", !q(".anim-include").checked);
+    list.appendChild(el);
+    return anim;
+  });
+  applyAnimDefaults();
+  $("anims-panel").hidden = state.anims.length === 0;
+  $("anims-hint").textContent =
+    "Each animation becomes a sequence. Weapons play them by activity: ACT_VM_IDLE while held, ACT_VM_DRAW when taken out, " +
+    "ACT_VM_MISSCENTER on every swing (ACT_VM_HITCENTER instead when it hits, if there is one).";
+}
+
+function updateKind() {
+  $("weapon-panel").hidden = !isWeapon();
+  applyAnimDefaults();
+  refresh();
+}
+
 // ---------- Model ----------
 
 async function loadModel(path) {
@@ -241,6 +330,8 @@ async function loadModel(path) {
     state.remembered.clear();
     state.partGroups.clear();
     state.groupBlank.clear();
+    state.rememberedAnims.clear();
+    state.anims = [];
   }
   state.model = path;
   state.loadingModel = true;
@@ -253,15 +344,23 @@ async function loadModel(path) {
   refresh();
   try {
     const info = await invoke("inspect_model", { path });
-    $("model-hint").textContent = `${path} · ${info.triangles} triangles`;
+    const bones = info.bones ? ` · ${info.bones} bone${info.bones === 1 ? "" : "s"}` : "";
+    $("model-hint").textContent = `${path} · ${info.triangles} triangles${bones}`;
+    state.modelInfo = { bones: info.bones, hasRightHand: info.hasRightHand };
+    // A model held by the right hand is most likely a weapon.
+    if (!state.kindTouched) $("kind").value = info.hasRightHand ? "weapon" : "prop";
+    $("weapon-panel").hidden = !isWeapon();
     renderSlots(info.materials);
     renderParts(info.parts);
+    renderAnims(info.animations);
   } catch (err) {
     state.model = null;
+    state.modelInfo = null;
     $("model-hint").textContent = path;
     $("model-card").classList.remove("filled");
     renderSlots([]);
     renderParts([]);
+    renderAnims([]);
     log(`error: ${err}`);
     showResult(false, "Could not read model", String(err));
   } finally {
@@ -308,6 +407,26 @@ async function convert() {
         scroll: v.scrollOn ? { rate: parseFloat(v.rate) || 0, angle: parseFloat(v.angle) || 0 } : null,
       };
     });
+    const animations = state.anims.map((a) => {
+      const v = readAnim(a);
+      return { source: a.name, sequence: v.sequence, activity: v.activity, looping: v.looping, skip: !v.include };
+    });
+    const number = (id) => parseFloat($(id).value);
+    const hitDelay = $("w-hit-delay").value.trim();
+    const weapon = isWeapon()
+      ? {
+          printName: $("w-print-name").value,
+          category: $("w-category").value,
+          holdType: $("w-hold-type").value,
+          damage: number("w-damage"),
+          range: number("w-range"),
+          hitDelay: hitDelay === "" ? null : parseFloat(hitDelay),
+          viewFov: number("w-fov"),
+        }
+      : null;
+    if (weapon && ![weapon.damage, weapon.range, weapon.viewFov, weapon.hitDelay ?? 0].every(Number.isFinite)) {
+      throw "damage, reach, hit time and FOV must be numbers";
+    }
     const res = await invoke("convert", {
       req: {
         model: state.model,
@@ -321,17 +440,52 @@ async function convert() {
           parts: g.parts,
           blank: state.groupBlank.get(g.name) || "last",
         })),
+        animations,
+        weapon,
       },
     });
     state.lastDir = res.dir;
     state.setupShown = false;
-    showResult(true, `Created ${res.modelPath}`, res.dir);
+    if (res.weaponClass) {
+      showResult(true, `Created weapon ${res.weaponClass}`, `${res.dir}\nIn Garry's Mod: give ${res.weaponClass} (or Weapons tab → ${$("w-category").value.trim() || "BMod"})`);
+    } else {
+      showResult(true, `Created ${res.modelPath}`, res.dir);
+    }
     if (state.settings?.openAfterConvert) {
       invoke("open_folder", { path: res.dir }).catch((e) => log(`error: ${e}`));
     }
   } catch (err) {
     log(`error: ${err}`);
     showResult(false, "Conversion failed", String(err));
+  } finally {
+    state.running = false;
+    refresh();
+  }
+}
+
+async function exportRig() {
+  if (busy()) return;
+  const path = await save({
+    defaultPath: "bmod_viewmodel_rig.glb",
+    filters: [{ name: "glTF binary", extensions: ["glb"] }],
+  });
+  if (typeof path !== "string") return;
+  state.running = true;
+  refresh();
+  $("result").hidden = true;
+  $("log").textContent = "";
+  $("log-box").open = true;
+  try {
+    const res = await invoke("export_rig", { path });
+    state.lastDir = res.path.replace(/[\\/][^\\/]*$/, "") || res.path;
+    showResult(
+      true,
+      "Exported the viewmodel rig",
+      `${res.path}\n${res.bones} bones. In Blender: File › Import › glTF, look through viewmodel_camera, and keep bmod_ref_arms for reference (BMod skips it).`,
+    );
+  } catch (err) {
+    log(`error: ${err}`);
+    showResult(false, "Could not export the rig", String(err));
   } finally {
     state.running = false;
     refresh();
@@ -362,7 +516,20 @@ async function loadEnvironment() {
       state.setupShown = false;
     }
   }
+  initWeaponFields(env);
   refresh();
+}
+
+/** Fills the hold types and weapon defaults (once; later calls keep what was typed). */
+function initWeaponFields(env) {
+  const holdType = $("w-hold-type");
+  if (holdType.options.length > 0) return;
+  for (const t of env.holdTypes) holdType.appendChild(new Option(t, t));
+  holdType.value = env.weapon.holdType;
+  $("w-category").value = env.weapon.category;
+  $("w-damage").value = env.weapon.damage;
+  $("w-range").value = env.weapon.range;
+  $("w-fov").value = env.weapon.viewFov;
 }
 
 /** Puts the default scale and collision onto the main form. */
@@ -385,6 +552,7 @@ function defaultSettings() {
     compileChunks: 8,
     studiomdlPath: "",
     winePath: "",
+    gmodPath: "",
   };
 }
 
@@ -401,6 +569,10 @@ function fillSettingsForm(s) {
   $("set-compile-chunks").value = String(s.compileChunks);
   $("set-studiomdl").value = s.studiomdlPath;
   $("set-wine").value = s.winePath;
+  $("set-gmod").value = s.gmodPath;
+  $("set-gmod-status").textContent = state.env?.gmod
+    ? `In use: ${state.env.gmod}`
+    : "Not found. Weapons need it for the arms; set the folder that contains garrysmod/.";
   updateModelPreview();
   updateBuildStatus();
 }
@@ -440,6 +612,7 @@ function readSettingsForm() {
     compileChunks: parseInt($("set-compile-chunks").value, 10),
     studiomdlPath: $("set-studiomdl").value,
     winePath: $("set-wine").value,
+    gmodPath: $("set-gmod").value,
   };
 }
 
@@ -569,6 +742,11 @@ async function init() {
   $("model-card").addEventListener("click", browseModel);
   $("name").addEventListener("input", () => (state.nameTouched = $("name").value.trim() !== ""));
   $("convert").addEventListener("click", convert);
+  $("kind").addEventListener("change", () => {
+    state.kindTouched = true;
+    updateKind();
+  });
+  $("export-rig").addEventListener("click", () => exportRig().catch((e) => log(`error: ${e}`)));
   $("open-folder").addEventListener("click", () => {
     if (state.lastDir) invoke("open_folder", { path: state.lastDir }).catch((e) => log(`error: ${e}`));
   });

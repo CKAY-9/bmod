@@ -13,7 +13,7 @@
         <img src="/icon.png" width="36" height="36" alt="BMod Icon">
         <h1>BMod</h1>
       </section>
-      <p>Model + textures → Garry's Mod static prop</p>
+      <p>Model + textures → Garry's Mod prop or weapon</p>
     </div>
     <div class="header-actions">
       <div id="env" class="env pending" title="">Checking toolchain…</div>
@@ -47,7 +47,31 @@
       <datalist id="group-names"></datalist>
     </section>
 
+    <section class="panel" id="anims-panel" hidden>
+      <h2>Animations</h2>
+      <p class="muted" id="anims-hint"></p>
+      <div id="anims"></div>
+      <datalist id="activities">
+        <option value="ACT_VM_IDLE">Idle (loops)</option>
+        <option value="ACT_VM_DRAW">Taking the weapon out</option>
+        <option value="ACT_VM_HOLSTER">Putting it away</option>
+        <option value="ACT_VM_MISSCENTER">Swing (played on every attack)</option>
+        <option value="ACT_VM_HITCENTER">Swing that hits</option>
+        <option value="ACT_VM_PRIMARYATTACK">Primary attack</option>
+        <option value="ACT_VM_SECONDARYATTACK">Secondary attack</option>
+        <option value="ACT_VM_RELOAD">Reload</option>
+        <option value="ACT_IDLE">Prop idle</option>
+      </datalist>
+    </section>
+
     <section class="panel options">
+      <label class="field">
+        <span>Type</span>
+        <select id="kind" title="A weapon is a viewmodel, a world model and the Lua that makes it swing">
+          <option value="prop">Prop</option>
+          <option value="weapon">Weapon (melee)</option>
+        </select>
+      </label>
       <label class="field wide">
         <span>Name</span>
         <input id="name" type="text" placeholder="from model file name" spellcheck="false" autocomplete="off">
@@ -84,6 +108,50 @@
           <option value="concave">Concave (keeps holes)</option>
         </select>
       </label>
+    </section>
+
+    <section class="panel" id="weapon-panel" hidden>
+      <h2>Weapon</h2>
+      <div class="rig-row">
+        <p class="muted">
+          Held in the right hand: start from Garry's Mod's arms. Export the rig, import it in Blender (File › Import › glTF),
+          parent your weapon to the bone <code>ValveBiped.Bip01_R_Hand</code>, and make actions <code>idle</code>,
+          <code>draw</code> and <code>swing</code> as copies of the rig's <code>idle</code>. Export as glTF with Animation mode
+          <em>Actions</em> and load the file here.
+        </p>
+        <button type="button" class="secondary" id="export-rig">Export rig…</button>
+      </div>
+      <p class="weapon-status" id="weapon-status" hidden></p>
+      <div class="options-grid">
+        <label class="field">
+          <span>Display name</span>
+          <input id="w-print-name" type="text" placeholder="from the name" spellcheck="false" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Category</span>
+          <input id="w-category" type="text" spellcheck="false" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Hold type <small>(third person)</small></span>
+          <select id="w-hold-type" title="How other players see the weapon held and swung"></select>
+        </label>
+        <label class="field">
+          <span>Damage</span>
+          <input id="w-damage" type="number" min="0" step="1">
+        </label>
+        <label class="field">
+          <span>Reach <small>(units)</small></span>
+          <input id="w-range" type="number" min="1" step="5">
+        </label>
+        <label class="field">
+          <span>Hit after <small>(seconds)</small></span>
+          <input id="w-hit-delay" type="number" min="0" step="0.05" placeholder="40% of the swing">
+        </label>
+        <label class="field">
+          <span>Viewmodel FOV <small>(°)</small></span>
+          <input id="w-fov" type="number" min="1" max="179" step="1" title="Match the rig camera's field of view you animated with">
+        </label>
+      </div>
     </section>
 
     <section class="actions">
@@ -189,6 +257,14 @@
             <button type="button" class="secondary" data-browse="set-studiomdl" data-kind="exe">Browse…</button>
           </div>
         </div>
+        <div class="field">
+          <span>Garry's Mod folder</span>
+          <div class="path-row">
+            <input id="set-gmod" type="text" spellcheck="false" autocomplete="off" placeholder="Find automatically">
+            <button type="button" class="secondary" data-browse="set-gmod" data-kind="folder">Browse…</button>
+          </div>
+          <small class="muted" id="set-gmod-status"></small>
+        </div>
         <div class="field" id="set-wine-field">
           <span>Wine</span>
           <div class="path-row">
@@ -256,6 +332,25 @@
           <option value="none">Shown, can't be hidden</option>
         </select>
       </label>
+    </div>
+  </template>
+
+  <template id="anim-template">
+    <div class="anim">
+      <div class="anim-head">
+        <strong class="anim-name"></strong>
+        <span class="muted anim-length"></span>
+      </div>
+      <label class="check"><input type="checkbox" class="anim-include" checked><span>Include</span></label>
+      <label class="field anim-seq-field">
+        <span>Sequence</span>
+        <input type="text" class="anim-seq" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="field anim-act-field">
+        <span>Activity</span>
+        <input type="text" class="anim-act" list="activities" spellcheck="false" autocomplete="off" placeholder="none">
+      </label>
+      <label class="check"><input type="checkbox" class="anim-loop"><span>Loop</span></label>
     </div>
   </template>
 
