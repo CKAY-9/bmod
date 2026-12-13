@@ -170,6 +170,11 @@ impl GameFs {
         Ok(Self { loose: vec![game], vpks })
     }
 
+    /// Also looks for loose files in `dir` (such as an addon's folder), before anything else.
+    pub fn prepend_dir(&mut self, dir: PathBuf) {
+        self.loose.insert(0, dir);
+    }
+
     /// Reads a game file such as `models/weapons/c_arms_citizen.mdl`.
     pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let rel = normalize(path);

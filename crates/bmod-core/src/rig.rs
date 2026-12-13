@@ -3,8 +3,10 @@
 //! The file holds the arms' armature (Valve's bone names and hierarchy), the
 //! arms themselves as a skinned reference mesh named `bmod_ref_arms` (BMod
 //! skips it when converting), and a camera where the player's eye is. The
-//! armature is posed like the first frame of an existing viewmodel animation,
-//! so the arms start in view.
+//! armature is posed like a frame of an existing viewmodel animation, so the
+//! arms start in view, and that pose is also an `idle` action with every bone
+//! keyed: Blender's exporter puts bones an action doesn't key back in their
+//! rest pose (an A-pose, out of view), so actions are best made by copying it.
 //!
 //! Axes match BMod's import: Blender's axes are Source's (+X forward, +Z up),
 //! and units are Source units divided by the scale (metres by default).
@@ -40,6 +42,8 @@ pub struct RigOptions {
     /// Viewmodel (under `models/weapons/`, without `.mdl`) and sequence whose
     /// first frame poses the arms; `None` leaves them in their rest pose.
     pub pose: Option<(String, String)>,
+    /// Frame of the pose sequence to use (0 is the first).
+    pub pose_frame: usize,
     /// Horizontal field of view in degrees at 4:3, like `SWEP.ViewModelFOV`.
     pub fov: f32,
     /// Source units per exported unit (39.37 for metres).
@@ -51,6 +55,7 @@ impl Default for RigOptions {
         Self {
             arms: DEFAULT_ARMS.into(),
             pose: Some((DEFAULT_POSE.0.into(), DEFAULT_POSE.1.into())),
+            pose_frame: 0,
             fov: DEFAULT_VIEWMODEL_FOV,
             scale: crate::convert::DEFAULT_SCALE,
         }
@@ -81,29 +86,33 @@ pub fn arms_rest(tools: &ToolPaths, arms: &str) -> Result<Skeleton> {
 
 /// Writes the rig to `out` (a `.glb` file).
 pub fn export_rig(tools: &ToolPaths, opts: &RigOptions, out: &Path, log: Logger) -> Result<RigSummary> {
+    export_rig_from(&open_fs(tools)?, opts, out, log)
+}
+
+/// Like [`export_rig`], reading models from `fs`.
+pub fn export_rig_from(fs: &GameFs, opts: &RigOptions, out: &Path, log: Logger) -> Result<RigSummary> {
     if !(opts.scale.is_finite() && opts.scale > 0.0) {
         bail!("scale must be a positive number");
     }
     if !(opts.fov > 1.0 && opts.fov < 179.0) {
         bail!("field of view must be between 1 and 179 degrees");
     }
-    let fs = open_fs(tools)?;
     let base = format!("models/weapons/{}", opts.arms);
     log(&format!("reading {base}.mdl"));
-    let arms = read_mdl(&fs, &opts.arms)?;
+    let arms = read_mdl(fs, &opts.arms)?;
     let verts = vvd::parse(&fs.require(&format!("{base}.vvd"))?).context("failed to read the arms' .vvd")?;
     let meshes = vtx::parse(&fs.require(&format!("{base}.dx90.vtx"))?).context("failed to read the arms' .dx90.vtx")?;
 
     // --- Pose: the arms' rest, with bones moved as in the chosen animation's first frame ---
     let mut locals: Vec<Affine3A> = arms.bones.iter().map(|b| Affine3A::from_rotation_translation(b.quat, b.pos)).collect();
     if let Some((model, sequence)) = &opts.pose {
-        let source = read_mdl(&fs, model)?;
+        let source = read_mdl(fs, model)?;
         let seq = source
             .sequences
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(sequence))
             .with_context(|| format!("{model} has no sequence '{sequence}'"))?;
-        let frame = source.first_frame(&source.animations[seq.animation])?;
+        let frame = source.frame(&source.animations[seq.animation], opts.pose_frame)?;
         let mut moved = 0;
         for (i, bone) in arms.bones.iter().enumerate() {
             if let Some(j) = source.bones.iter().position(|b| b.name == bone.name) {
@@ -111,7 +120,7 @@ pub fn export_rig(tools: &ToolPaths, opts: &RigOptions, out: &Path, log: Logger)
                 moved += 1;
             }
         }
-        log(&format!("posed {moved} bones like the first frame of {model} '{}'", seq.name));
+        log(&format!("posed {moved} bones like frame {} of {model} '{}'", opts.pose_frame, seq.name));
     }
     let pose = arms.posed(&locals);
     let bind = arms.reference_pose()?;
@@ -152,14 +161,26 @@ pub fn export_rig(tools: &ToolPaths, opts: &RigOptions, out: &Path, log: Logger)
     let n = arms.bones.len();
     let mut nodes: Vec<Value> = vec![json!({"name": "Armature"})];
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    let mut idle = json!({"name": "idle", "samplers": [], "channels": []});
+    let time = opts.pose.is_some().then(|| glb.accessor(bytemuck(&[0.0f32]), 1, "SCALAR", FLOAT, Some((vec![0.0], vec![0.0]))));
     for (i, bone) in arms.bones.iter().enumerate() {
         let local = to_gltf(match bone.parent {
             Some(p) => pose[p].inverse() * pose[i],
             None => pose[i],
         });
         let (_, r, t) = local.to_scale_rotation_translation();
-        nodes.push(json!({"name": bone.name, "translation": t.to_array(), "rotation": r.normalize().to_array()}));
+        let (t, r) = (t.to_array(), r.normalize().to_array());
+        nodes.push(json!({"name": bone.name, "translation": t, "rotation": r}));
         children[bone.parent.map_or(0, |p| p + 1)].push(i + 1);
+        if let Some(time) = time {
+            for (path, value, kind) in [("translation", &t[..], "VEC3"), ("rotation", &r[..], "VEC4")] {
+                let output = glb.accessor(bytemuck(value), 1, kind, FLOAT, None);
+                let samplers = idle["samplers"].as_array_mut().unwrap();
+                samplers.push(json!({"input": time, "output": output, "interpolation": "LINEAR"}));
+                let sampler = samplers.len() - 1;
+                idle["channels"].as_array_mut().unwrap().push(json!({"sampler": sampler, "target": {"node": i + 1, "path": path}}));
+            }
+        }
     }
     let mesh_node = nodes.len();
     children[0].push(mesh_node);
@@ -225,7 +246,7 @@ pub fn export_rig(tools: &ToolPaths, opts: &RigOptions, out: &Path, log: Logger)
         primitives.push(json!({"attributes": attributes, "indices": indices, "material": materials.len()}));
 
         let mut mat = json!({"name": name, "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 1.0}});
-        match texture_png(&fs, &arms, name) {
+        match texture_png(fs, &arms, name) {
             Ok(png) => {
                 let image = glb.image(&png);
                 mat["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index": image});
@@ -237,7 +258,7 @@ pub fn export_rig(tools: &ToolPaths, opts: &RigOptions, out: &Path, log: Logger)
     }
 
     let yfov = 2.0 * ((opts.fov.to_radians() / 2.0).tan() * 0.75).atan();
-    let doc = json!({
+    let mut doc = json!({
         "asset": {"version": "2.0", "generator": "BMod"},
         "scene": 0,
         "scenes": [{"name": "viewmodel", "nodes": [0, camera_node]}],
@@ -248,6 +269,9 @@ pub fn export_rig(tools: &ToolPaths, opts: &RigOptions, out: &Path, log: Logger)
                      "perspective": {"yfov": yfov, "znear": 0.01, "zfar": 100.0, "aspectRatio": 16.0 / 9.0}}],
         "materials": materials,
     });
+    if time.is_some() {
+        doc["animations"] = json!([idle]);
+    }
     std::fs::write(out, glb.finish(doc)?).with_context(|| format!("failed to write {}", out.display()))?;
     log(&format!("wrote {}: {n} bones, {triangles} triangles, {textures} texture(s)", out.display()));
     Ok(RigSummary { bones: n, triangles, textures })

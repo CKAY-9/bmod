@@ -646,6 +646,7 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
             concave_pieces,
             static_prop: skeleton.is_none(),
             bonemerge: &[],
+            viewmodel: false,
         }),
     )?;
 
@@ -839,9 +840,17 @@ fn prepare_weapon(
     })?;
     let bonemerge = match rig::arms_rest(tools, &w.arms) {
         Ok(rest) => {
-            let matched = skel.retarget_rest(animations, &rest);
-            log(&format!("matched {} bone(s) to the rest pose of Garry's Mod's {}", matched.len(), w.arms));
-            matched
+            let fit = skel.retarget_rest(animations, &rest);
+            log(&format!("matched {} bone(s) to the rest pose of Garry's Mod's {}", fit.matched.len(), w.arms));
+            // Source units by now; a hand's width is about 3.
+            if fit.misfit > 1.0 {
+                log(&format!(
+                    "warning: the armature's rest pose is not {}'s (a bone is {:.1} units off); \
+                     keep the rig's bones as exported, or the hands may come out bent",
+                    w.arms, fit.misfit
+                ));
+            }
+            fit.matched
         }
         Err(e) => {
             log(&format!(
@@ -943,6 +952,7 @@ impl WeaponBuild<'_> {
                 concave_pieces: None,
                 static_prop: false,
                 bonemerge: &bonemerge,
+                viewmodel: true,
             }),
         )?;
         let world_idle = format!("{world}_idle.smd");
@@ -960,6 +970,7 @@ impl WeaponBuild<'_> {
                 concave_pieces,
                 static_prop: false,
                 bonemerge: &[],
+                viewmodel: false,
             }),
         )?;
 

@@ -209,17 +209,25 @@ impl Mdl {
     /// Each bone's transform relative to its parent in the first frame of an
     /// animation. Bones the animation doesn't move keep their rest transform.
     pub fn first_frame(&self, animation: &MdlAnimation) -> Result<Vec<Affine3A>> {
+        self.frame(animation, 0)
+    }
+
+    /// Like [`Mdl::first_frame`], for any frame (clamped to the last).
+    pub fn frame(&self, animation: &MdlAnimation, frame: usize) -> Result<Vec<Affine3A>> {
         let b = Bytes(&self.bytes);
         let desc = animation.desc;
         if b.i32(desc + 52)? != 0 {
             bail!("animation '{}' is stored in a separate .ani file", animation.name);
         }
-        // Long animations are split into sections; frame 0 is in the first.
-        let anim = if b.i32(desc + 84)? != 0 {
-            let section = b.rel(desc, desc + 80)?;
-            b.rel(desc, section + 4)?
+        let frame = frame.min(animation.frames.saturating_sub(1));
+        // Long animations are split into sections of `section_frames` frames.
+        let section_frames = b.index(desc + 84)?;
+        let (anim, frame) = if section_frames != 0 {
+            let section = frame / section_frames;
+            let sections = b.rel(desc, desc + 80)?;
+            (b.rel(desc, sections + section * 8 + 4)?, frame - section * section_frames)
         } else {
-            b.rel(desc, desc + 56)?
+            (b.rel(desc, desc + 56)?, frame)
         };
         let mut pose: Vec<(Vec3, Quat)> = self.bones.iter().map(|bone| (bone.pos, bone.quat)).collect();
         let mut at = anim;
@@ -241,7 +249,7 @@ impl Mdl {
                 data += 6;
                 let mut angles = [0.0f32; 3];
                 for (j, angle) in angles.iter_mut().enumerate() {
-                    *angle = first_value(b, ptr, j)? * bone.rot_scale[j] + if delta { 0.0 } else { bone.rot[j] };
+                    *angle = anim_value(b, ptr, j, frame)? * bone.rot_scale[j] + if delta { 0.0 } else { bone.rot[j] };
                 }
                 Quat::from_euler(EulerRot::ZYX, angles[2], angles[1], angles[0])
             } else if delta {
@@ -255,7 +263,7 @@ impl Mdl {
             } else if flags & ANIM_ANIMPOS != 0 {
                 let mut p = [0.0f32; 3];
                 for (j, v) in p.iter_mut().enumerate() {
-                    *v = first_value(b, data, j)? * bone.pos_scale[j] + if delta { 0.0 } else { bone.pos[j] };
+                    *v = anim_value(b, data, j, frame)? * bone.pos_scale[j] + if delta { 0.0 } else { bone.pos[j] };
                 }
                 Vec3::from_array(p)
             } else if delta {
@@ -329,21 +337,29 @@ impl Mdl {
     }
 }
 
-/// Value of channel `j` at frame 0 from an `mstudioanim_valueptr_t` at `ptr`
+/// Value of channel `j` at `frame` from an `mstudioanim_valueptr_t` at `ptr`
 /// (three offsets, relative to `ptr`, to run-length encoded values; 0 = all zero).
-fn first_value(b: Bytes, ptr: usize, j: usize) -> Result<f32> {
+fn anim_value(b: Bytes, ptr: usize, j: usize, frame: usize) -> Result<f32> {
     let offset = b.u16(ptr + j * 2)? as i16;
     if offset == 0 {
         return Ok(0.0);
     }
-    // Each run starts with {valid: u8, total: u8}, followed by `valid` values.
-    // Frame 0 is the first value of the first run.
-    let run = (ptr as i64 + offset as i64) as usize;
-    let valid = b.u8(run)?;
-    if valid == 0 {
-        bail!("empty animation value run");
+    // Runs of {valid: u8, total: u8} followed by `valid` values: the run covers
+    // `total` frames, and frames past the valid ones repeat the last value.
+    let mut run = (ptr as i64 + offset as i64) as usize;
+    let mut k = frame;
+    loop {
+        let (valid, total) = (b.u8(run)? as usize, b.u8(run + 1)? as usize);
+        if valid == 0 || total == 0 {
+            bail!("corrupt animation value run");
+        }
+        if k < total {
+            let i = k.min(valid - 1) + 1;
+            return Ok(b.u16(run + i * 2)? as i16 as f32);
+        }
+        k -= total;
+        run += (valid + 1) * 2;
     }
-    Ok(b.u16(run + 2)? as i16 as f32)
 }
 
 fn quaternion48(b: [u8; 6]) -> Quat {
@@ -378,6 +394,19 @@ fn f16_to_f32(h: u16) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_length_values() {
+        // valueptr at 0 with channel 0 at offset 6: runs {valid 2, total 3}: 10, 20; {1, 2}: -5
+        let mut bytes = vec![6, 0, 0, 0, 0, 0];
+        for v in [[2u8, 3], 10i16.to_le_bytes(), 20i16.to_le_bytes(), [1, 2], (-5i16).to_le_bytes()] {
+            bytes.extend(v);
+        }
+        let b = Bytes(&bytes);
+        let at = |f| anim_value(b, 0, 0, f).unwrap();
+        assert_eq!([at(0), at(1), at(2), at(3), at(4)], [10.0, 20.0, 20.0, -5.0, -5.0]);
+        assert_eq!(anim_value(b, 0, 1, 3).unwrap(), 0.0, "offset 0 means zero");
+    }
 
     #[test]
     fn packed_values() {

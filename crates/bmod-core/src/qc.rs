@@ -23,6 +23,11 @@ pub struct QcParams<'a> {
     /// Bones kept even though no vertex uses them, because another model's bones
     /// merge onto them by name (the player's hands on a viewmodel).
     pub bonemerge: &'a [&'a str],
+    /// A viewmodel, drawn at the player's eye looking down +X. studiomdl turns
+    /// every sequence 90 degrees about Z unless told otherwise, which would point
+    /// a viewmodel's arms off to the side; props don't mind (and keep it, so
+    /// animated props face the same way as static ones).
+    pub viewmodel: bool,
 }
 
 /// One `$sequence`.
@@ -69,6 +74,9 @@ pub fn generate(p: &QcParams) -> String {
         let _ = writeln!(bodies, "$body \"body.{}\" \"{reference}\"", i + 2);
     }
     let mut sequences = String::new();
+    if p.viewmodel {
+        sequences.push_str("$origin 0 0 0 -90\n");
+    }
     for bone in p.bonemerge {
         let _ = writeln!(sequences, "$bonemerge \"{bone}\"");
     }
@@ -128,6 +136,7 @@ mod tests {
             concave_pieces,
             static_prop: true,
             bonemerge: &[],
+            viewmodel: false,
         }
     }
 
@@ -153,11 +162,12 @@ mod tests {
             sequences: &sequences,
             static_prop: false,
             bonemerge: &["ValveBiped.Bip01_R_Hand", "ValveBiped.Bip01_L_Hand"],
+            viewmodel: true,
             ..params(None, &[])
         });
         assert!(!qc.contains("$staticprop") && !qc.contains("$collisionmodel"));
         assert!(qc.ends_with(
-            "$surfaceprop \"default\"\n\
+            "$surfaceprop \"default\"\n$origin 0 0 0 -90\n\
              $bonemerge \"ValveBiped.Bip01_R_Hand\"\n$bonemerge \"ValveBiped.Bip01_L_Hand\"\n\
              $sequence \"idle\" \"c_idle.smd\" fps 30 loop activity ACT_VM_IDLE 1\n\
              $sequence \"swing\" \"c_swing.smd\" fps 24.5 activity ACT_VM_MISSCENTER 1\n\

@@ -157,12 +157,18 @@ fn exported_rig_reimports() {
         std::fs::write(&path, json.to_string_pretty().unwrap()).unwrap();
         let scene = load_scene(&path, 30.0, &|l| println!("{l}")).unwrap();
         assert_eq!(scene.mesh.triangles.len(), summary.triangles);
-        scene.skeleton.unwrap()
+        (scene.skeleton.unwrap(), scene.animations)
     };
+    let (skel, animations) = skel;
     assert_eq!(skel.bones.len(), arms.bones.len());
     let hand = skel.find("ValveBiped.Bip01_R_Hand").unwrap();
+    // Bound at the arms' rest pose (the skin), posed as the chosen animation (the nodes).
+    let arms = arms.skeleton();
+    let rest = arms.bones[arms.find("ValveBiped.Bip01_R_Hand").unwrap()].bind.translation;
+    assert!((skel.bones[hand].bind.translation * 39.37).abs_diff_eq(rest, 1e-2));
+    let [idle] = &animations[..] else { panic!("the pose should be held as one idle") };
     let expected = source_pose[source.bones.iter().position(|b| b.name == "ValveBiped.Bip01_R_Hand").unwrap()];
-    let got = skel.bones[hand].bind.translation * 39.37;
+    let got = idle.frames[0][hand].translation * 39.37;
     println!("right hand {got} vs {pose_seq} {}", expected.translation);
     assert!(got.abs_diff_eq(expected.translation, 1e-2));
     std::fs::remove_dir_all(dir).ok();
@@ -186,7 +192,7 @@ fn converts_weapon() {
         .map(|m| MaterialOptions { slot: m.name.clone(), texture: root.join("cube.png"), alpha: Default::default(), double_sided: false, scroll: None })
         .collect();
     let opts = ConvertOptions {
-        model,
+        model: model.clone(),
         materials,
         name: "hammer".into(),
         scale: 39.37,
@@ -215,11 +221,25 @@ fn converts_weapon() {
     assert_eq!(bones.len(), 4, "arm bones survive without vertices");
     let seqs: Vec<(&str, &str)> = view.sequences.iter().map(|s| (s.name.as_str(), s.activity.as_str())).collect();
     assert_eq!(seqs, [("idle", "ACT_VM_IDLE"), ("draw", "ACT_VM_DRAW"), ("swing", "ACT_VM_MISSCENTER")]);
-    // The hand was put on c_arms' rest pose.
+    // The hand was given c_arms' rest axes: relative to the forearm it is turned
+    // exactly as there (its position is the file's).
     let arms = Mdl::parse(&fs().require("models/weapons/c_arms_citizen.mdl").unwrap()).unwrap().skeleton();
-    let hand_rest = arms.bones[arms.find("ValveBiped.Bip01_R_Hand").unwrap()].bind;
-    let hand_here = view.skeleton().bones[1].bind;
-    assert!(hand_here.abs_diff_eq(hand_rest, 1e-2), "{hand_here:?} vs {hand_rest:?}");
+    let rest = |s: &bmod_core::skeleton::Skeleton, name: &str| s.bones[s.find(name).unwrap()].bind;
+    let view_skel = view.skeleton();
+    let relative = |s| rest(s, "ValveBiped.Bip01_R_Forearm").inverse() * rest(s, "ValveBiped.Bip01_R_Hand");
+    let (here, there) = (relative(&view_skel), relative(&arms));
+    assert!(here.matrix3.abs_diff_eq(there.matrix3, 1e-3), "{here:?} vs {there:?}");
+
+    // In game the animation puts the hand where the file does (studiomdl's default
+    // rotation of sequences is undone for viewmodels).
+    let scene = bmod_core::import::load_scene(&model, 30.0, &|_| {}).unwrap();
+    let file_skel = scene.skeleton.unwrap();
+    let file_hand = scene.animations[0].frames[0][file_skel.find("ValveBiped.Bip01_R_Hand").unwrap()].translation
+        * bmod_core::convert::DEFAULT_SCALE;
+    let idle = view.animations.iter().find(|a| a.name.trim_start_matches('@') == "idle").unwrap();
+    let posed = view.posed(&view.frame(idle, 0).unwrap());
+    let game_hand = posed[view_skel.find("ValveBiped.Bip01_R_Hand").unwrap()].translation;
+    assert!(game_hand.abs_diff_eq(file_hand, 0.05), "{game_hand} vs {file_hand}");
 
     let world = Mdl::parse(&std::fs::read(out.dir.join(out.world_model.unwrap())).unwrap()).unwrap();
     assert_eq!(world.bones.len(), 1);

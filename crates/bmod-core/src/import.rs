@@ -34,6 +34,8 @@ pub struct Scene {
     /// Present when the file has an armature or animated objects.
     pub skeleton: Option<Skeleton>,
     /// Sampled animations; empty without a skeleton. Names are sanitized and unique.
+    /// An armature posed without keyframes (such as BMod's viewmodel rig before
+    /// animating) gets a one-frame `idle` holding that pose.
     pub animations: Vec<Animation>,
 }
 
@@ -196,7 +198,32 @@ fn load_gltf(path: &Path, fps: f32, log: Logger) -> Result<Scene> {
         let local = Mat4::from_cols_array_2d(&doc.nodes().nth(n).unwrap().transform().matrix());
         rest_world[n] = graph.parent[n].map_or(Mat4::IDENTITY, |p| rest_world[p]) * local;
     }
-    let scaled_bones = bone_nodes.iter().any(|&n| has_scale(&Affine3A::from_mat4(rest_world[n])));
+    // Bind pose: where the geometry sits relative to its bones. Skin joints are
+    // bound where their inverse bind matrices say, which can differ from the pose
+    // the nodes are in; everything else is bound where it rests.
+    let mut joint_bind: Vec<Option<Mat4>> = vec![None; count];
+    for skin in doc.skins() {
+        let ibms: Vec<[[f32; 4]; 4]> =
+            skin.reader(buffer).read_inverse_bind_matrices().map(Iterator::collect).unwrap_or_default();
+        for (k, j) in skin.joints().enumerate() {
+            let slot = &mut joint_bind[j.index()];
+            if slot.is_none() {
+                let ibm = ibms.get(k).map_or(Mat4::IDENTITY, Mat4::from_cols_array_2d);
+                *slot = Some(ibm.inverse()).filter(|m| m.is_finite() && ibm.determinant().abs() > 1e-12);
+            }
+        }
+    }
+    let mut bind_world = vec![Mat4::IDENTITY; count];
+    for &n in &graph.order {
+        bind_world[n] = match joint_bind[n] {
+            Some(m) => m,
+            None => {
+                let local = Mat4::from_cols_array_2d(&doc.nodes().nth(n).unwrap().transform().matrix());
+                graph.parent[n].map_or(Mat4::IDENTITY, |p| bind_world[p]) * local
+            }
+        };
+    }
+    let scaled_bones = bone_nodes.iter().any(|&n| has_scale(&Affine3A::from_mat4(bind_world[n])));
 
     let skeleton = animated.then(|| {
         let mut bones = Vec::with_capacity(bone_nodes.len() + first);
@@ -213,7 +240,7 @@ fn load_gltf(path: &Path, fps: f32, log: Logger) -> Result<Scene> {
                 }
                 name = format!("{base}_{k}");
             }
-            let bind = to_source(Affine3A::from_mat4(rest_world[n]));
+            let bind = to_source(Affine3A::from_mat4(bind_world[n]));
             bones.push(Bone { name, parent: graph.parent[n].and_then(|p| graph.bone_above(p)), bind });
         }
         Skeleton { bones }
@@ -238,7 +265,7 @@ fn load_gltf(path: &Path, fps: f32, log: Logger) -> Result<Scene> {
             (Some(name), _) | (None, Some(name)) => mesh.part_slot(name),
             (None, None) => mesh.part_slot(&format!("part_{}", node.index())),
         };
-        let world = rest_world[n];
+        let world = bind_world[n];
         let rigid = (world, Mat3::from_mat4(world).inverse().transpose(), world.determinant() < 0.0);
         let rigid_links = Links::single(graph.bone_above(n).unwrap_or(0) as u16);
         // Joint matrices for a skinned mesh: joint pose times inverse bind matrix.
@@ -252,7 +279,7 @@ fn load_gltf(path: &Path, fps: f32, log: Logger) -> Result<Scene> {
                 .enumerate()
                 .map(|(k, j)| {
                     let ibm = ibms.get(k).copied().unwrap_or(Mat4::IDENTITY);
-                    (rest_world[j.index()] * ibm, graph.bone[j.index()].unwrap_or(0) as u16)
+                    (bind_world[j.index()] * ibm, graph.bone[j.index()].unwrap_or(0) as u16)
                 })
                 .collect()
         });
@@ -386,6 +413,19 @@ fn load_gltf(path: &Path, fps: f32, log: Logger) -> Result<Scene> {
         }
         if scaled_bones {
             log("note: the armature is scaled; its bones were made unscaled (the mesh keeps its shape)");
+        }
+    }
+
+    // Without animations, keep the pose the nodes are in if it isn't the bind pose.
+    if let (Some(skeleton), true) = (&skeleton, animations.is_empty()) {
+        let mut frame: Vec<Affine3A> = skeleton.bones.iter().map(|b| b.bind).collect();
+        for &n in &bone_nodes {
+            frame[graph.bone[n].unwrap()] = to_source(Affine3A::from_mat4(rest_world[n]));
+        }
+        let scale = frame.iter().map(|f| f.translation.abs().max_element()).fold(1.0f32, f32::max);
+        if frame.iter().zip(&skeleton.bones).any(|(f, b)| !f.abs_diff_eq(b.bind, 1e-5 * scale)) {
+            log("the armature is posed but has no animations; holding that pose as 'idle'");
+            animations.push(Animation { name: "idle".into(), fps, frames: vec![frame] });
         }
     }
 
@@ -702,6 +742,32 @@ mod tests {
         ];
         let expected: std::collections::BTreeSet<String> = expected.iter().map(|l| format!("{l:?}")).collect();
         assert_eq!(kinds, expected);
+    }
+
+    #[test]
+    fn posed_armature_binds_at_its_skin_and_holds_the_pose() {
+        // The same skin as hammer_rig.glb, with the forearm node turned 40 degrees
+        // further and no animations (like BMod's viewmodel rig).
+        let rig = fixture("hammer_rig.glb");
+        let posed = fixture("posed_rig.glb");
+        let (a, b) = (rig.skeleton.as_ref().unwrap(), posed.skeleton.as_ref().unwrap());
+        for (x, y) in a.bones.iter().zip(&b.bones) {
+            assert!(x.bind.abs_diff_eq(y.bind, 1e-5), "{} binds where its inverse bind matrix says", x.name);
+        }
+        // Geometry, rigid and skinned alike, is placed at the bind pose.
+        for (x, y) in rig.mesh.triangles.iter().flatten().zip(posed.mesh.triangles.iter().flatten()) {
+            assert!(Vec3::from(x.pos).abs_diff_eq(Vec3::from(y.pos), 1e-5));
+        }
+        // The nodes' pose becomes a one-frame idle: the forearm turned, the rest following.
+        let [idle] = &posed.animations[..] else { panic!("{:?}", posed.animations) };
+        assert_eq!((idle.name.as_str(), idle.frames.len()), ("idle", 1));
+        let pose = &idle.frames[0];
+        assert!((angle(pose[0], b.bones[0].bind) - 40.0).abs() < 1e-2);
+        let locals = b.locals(pose);
+        let bind = b.locals(&b.bind_pose());
+        for k in 1..4 {
+            assert!(locals[k].abs_diff_eq(bind[k], 1e-5));
+        }
     }
 
     #[test]

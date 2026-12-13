@@ -236,7 +236,9 @@ def box(sx, sy, sz, x0=0.0):
     return p
 
 
-def make_hammer_rig():
+def make_hammer_rig(posed=False):
+    """hammer_rig.glb; with `posed`, posed_rig.glb: the same skin with the forearm
+    node turned 40 degrees away from its bind pose and no animations."""
     b = Builder()
     # Nodes: 0 Armature, 1 forearm, 2 hand, 3 hammer, 4 finger, 5 Sleeve, 6 Head, 7 bmod_ref_arms
     arm_t, arm_r = (0.0, 0.05, -0.02), quat((0, 1, 0), 30)
@@ -267,6 +269,8 @@ def make_hammer_rig():
         else:
             jw.append((1, 0, 1, 0)); ww.append((0.5, 0.3, 0.2, 0))  # hand listed twice
     ref = box(0.1, 0.02, 0.02)
+    if posed:  # after the inverse bind matrices, so only the nodes move
+        bones[0] = (*bones[0][:3], quat((0, 0, 1), 50))
 
     meshes = [
         {"name": "Sleeve", "primitives": [b.prim(sleeve, 0, jw, ww)]},
@@ -302,11 +306,11 @@ def make_hammer_rig():
     channel(swing, 2, "translation", [0.0, 0.4],
             [(0, 0, 0), (0.25, 0, 0), (0, 0.5, 0), (0, -0.5, 0), (0.25, 0.1, 0), (0, 0, 0)], "CUBICSPLINE")
 
-    b.write(OUT / "hammer_rig.glb", {
+    b.write(OUT / ("posed_rig.glb" if posed else "hammer_rig.glb"), {
         "scene": 0, "scenes": [{"nodes": [0]}], "nodes": nodes, "meshes": meshes,
         "materials": [{"name": "Handle"}, {"name": "Metal"}, {"name": "Skin"}],
         "skins": [{"joints": joints, "inverseBindMatrices": b.add(ibm, "MAT4")}],
-        "animations": [idle, draw, swing],
+        **({} if posed else {"animations": [idle, draw, swing]}),
     })
 
 
@@ -335,5 +339,6 @@ if __name__ == "__main__":
     make_cube()
     make_printer()
     make_hammer_rig()
+    make_hammer_rig(posed=True)
     make_fan()
     print("fixtures written to", OUT)
