@@ -42,10 +42,44 @@ pub struct ToolPaths {
     pub wine: Option<PathBuf>,
     /// Build preferred when studiomdl is found automatically; ignored for an explicit path.
     pub build: Build,
+    /// The GarrysMod folder (holding `garrysmod/` and `bin/`), for reading the
+    /// game's own models such as the viewmodel arms.
+    pub gmod: Option<PathBuf>,
 }
 
+/// Where Garry's Mod is installed, relative to a Steam library folder.
+const GMOD_DIR: &str = "steamapps/common/GarrysMod";
 /// Where Garry's Mod keeps studiomdl, relative to a Steam library folder.
 const GMOD_BIN: &str = "steamapps/common/GarrysMod/bin";
+
+fn is_gmod_root(dir: &Path) -> bool {
+    dir.join("garrysmod/garrysmod_dir.vpk").is_file()
+}
+
+/// The Garry's Mod install: `paths.gmod` if set, then `BMOD_GMOD`, then the
+/// install that an explicit studiomdl path points into, then the Steam libraries.
+pub fn gmod_root(paths: &ToolPaths) -> Result<PathBuf> {
+    if let Some(p) = &paths.gmod {
+        if is_gmod_root(p) {
+            return Ok(p.clone());
+        }
+        bail!("{} is not a Garry's Mod folder (it should contain garrysmod/garrysmod_dir.vpk; check BMod's settings)", p.display());
+    }
+    let from_env = std::env::var_os("BMOD_GMOD").map(PathBuf::from);
+    // studiomdl lives in bin/ or bin/win64/.
+    let from_studiomdl = paths
+        .studiomdl
+        .iter()
+        .chain(std::env::var_os("BMOD_STUDIOMDL").map(PathBuf::from).iter())
+        .flat_map(|exe| exe.ancestors().skip(2).take(2).map(Path::to_path_buf).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    from_env
+        .into_iter()
+        .chain(from_studiomdl)
+        .chain(steam_libraries().into_iter().map(|lib| lib.join(GMOD_DIR)))
+        .find(|p| is_gmod_root(p))
+        .context("could not find Garry's Mod. Install it through Steam, or set its folder in BMod's settings")
+}
 
 /// The studiomdl builds found in the Steam libraries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

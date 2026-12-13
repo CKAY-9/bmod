@@ -70,7 +70,7 @@ impl Settings {
     fn tools(&self) -> ToolPaths {
         let path = |s: &str| (!s.is_empty()).then(|| PathBuf::from(s));
         let build = if self.studiomdl_build == "32" { StudiomdlBuild::X86 } else { StudiomdlBuild::X64 };
-        ToolPaths { studiomdl: path(&self.studiomdl_path), wine: path(&self.wine_path), build }
+        ToolPaths { studiomdl: path(&self.studiomdl_path), wine: path(&self.wine_path), build, gmod: None }
     }
 
     /// Trims and checks user input, returning a message for the first problem.

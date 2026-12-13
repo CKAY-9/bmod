@@ -12,6 +12,7 @@ pub mod qc;
 pub mod skeleton;
 pub mod smd;
 pub mod texcache;
+pub mod valve;
 pub mod vmt;
 pub mod vtf;
 
