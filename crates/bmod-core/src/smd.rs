@@ -1,9 +1,12 @@
-//! Valve SMD writer for single-bone static meshes.
+//! Valve SMD writer: single-bone static meshes, and skeletal meshes with animations.
 
 use std::fmt::Write as _;
 
+use glam::Affine3A;
+
 use crate::collision::Triangle;
-use crate::mesh::Mesh;
+use crate::mesh::{Links, Mesh};
+use crate::skeleton::{Animation, Skeleton, smd_euler};
 
 /// The single `root` bone at rest.
 const SKELETON: &str = "version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0 0 0 0 0 0\nend\n";
@@ -61,6 +64,99 @@ pub fn reference(mesh: &Mesh) -> String {
     out
 }
 
+/// Appends the `nodes` block and a `skeleton` block opening with `time 0` at `pose`
+/// (bone-to-world transforms). More frames can follow before `end`.
+fn push_skeleton_start(out: &mut String, skel: &Skeleton, pose: &[Affine3A]) {
+    out.push_str("version 1\nnodes\n");
+    for (i, bone) in skel.bones.iter().enumerate() {
+        // SMD names are quoted and can't contain quotes.
+        let name = bone.name.replace('"', "'");
+        let parent = bone.parent.map_or(-1, |p| p as i64);
+        let _ = writeln!(out, "{i} \"{name}\" {parent}");
+    }
+    out.push_str("end\nskeleton\n");
+    push_frame(out, skel, 0, pose);
+}
+
+/// Appends `time <n>` and every bone's parent-relative position and rotation.
+fn push_frame(out: &mut String, skel: &Skeleton, n: usize, pose: &[Affine3A]) {
+    let _ = writeln!(out, "time {n}");
+    for (i, local) in skel.locals(pose).into_iter().enumerate() {
+        let (_, rotation, translation) = local.to_scale_rotation_translation();
+        let _ = write!(out, "{i}");
+        for c in translation.to_array().into_iter().chain(smd_euler(rotation)) {
+            out.push(' ');
+            push_f(out, c);
+        }
+        out.push('\n');
+    }
+}
+
+/// Appends one SMD vertex line with its bone links.
+fn push_linked_vertex(out: &mut String, pos: [f32; 3], normal: [f32; 3], uv: [f32; 2], links: &Links) {
+    let _ = write!(out, "{}", links.bones[0]);
+    for c in pos.into_iter().chain(normal).chain(uv) {
+        out.push(' ');
+        push_f(out, c);
+    }
+    let _ = write!(out, " {}", links.count);
+    for (bone, weight) in links.iter() {
+        let _ = write!(out, " {bone} ");
+        push_f(out, weight);
+    }
+    out.push('\n');
+}
+
+/// Reference mesh for a skeletal model: the skeleton in its bind pose, then
+/// triangles whose vertices name the bones they follow.
+pub fn skinned_reference(mesh: &Mesh, skel: &Skeleton) -> String {
+    let mut out = String::with_capacity(4096 + mesh.triangles.len() * 300);
+    push_skeleton_start(&mut out, skel, &skel.bind_pose());
+    out.push_str("end\ntriangles\n");
+    for (tri, &mat) in mesh.triangles.iter().zip(&mesh.tri_material) {
+        out.push_str(&mesh.materials[mat as usize]);
+        out.push('\n');
+        for v in tri {
+            push_linked_vertex(&mut out, v.pos, v.normal, v.uv, &v.links);
+        }
+    }
+    out.push_str("end\n");
+    out
+}
+
+/// Skeleton-only SMD holding the bind pose, for a skeletal model's default
+/// sequence when the file has no animations.
+pub fn bind_pose(skel: &Skeleton) -> String {
+    let mut out = String::new();
+    push_skeleton_start(&mut out, skel, &skel.bind_pose());
+    out.push_str("end\n");
+    out
+}
+
+/// Animation SMD: one skeleton frame per sampled frame.
+pub fn animation(skel: &Skeleton, anim: &Animation) -> String {
+    let mut out = String::with_capacity(64 + anim.frames.len() * skel.bones.len() * 80);
+    let mut frames = anim.frames.iter();
+    let first = frames.next().map_or_else(|| skel.bind_pose(), Clone::clone);
+    push_skeleton_start(&mut out, skel, &first);
+    for (n, pose) in frames.enumerate() {
+        push_frame(&mut out, skel, n + 1, pose);
+    }
+    out.push_str("end\n");
+    out
+}
+
+/// Physics mesh for a skeletal model: [`physics`] with the model's skeleton,
+/// every vertex on `bone`.
+pub fn skinned_physics(pieces: &[Vec<Triangle>], skel: &Skeleton, bone: u16) -> String {
+    let mut out = String::new();
+    push_skeleton_start(&mut out, skel, &skel.bind_pose());
+    out.push_str("end\ntriangles\n");
+    push_physics_triangles(&mut out, pieces, &bone.to_string());
+    out.push_str("end\n");
+    out
+}
+
 /// Physics mesh from closed convex pieces; UVs unused.
 ///
 /// studiomdl finds the pieces of a `$concave` model by welding identical
@@ -71,6 +167,12 @@ pub fn physics(pieces: &[Vec<Triangle>]) -> String {
     let tris: usize = pieces.iter().map(Vec::len).sum();
     let mut out = String::with_capacity(HEADER.len() + tris * 180);
     out.push_str(HEADER);
+    push_physics_triangles(&mut out, pieces, "0");
+    out.push_str("end\n");
+    out
+}
+
+fn push_physics_triangles(out: &mut String, pieces: &[Vec<Triangle>], bone: &str) {
     for piece in pieces {
         let pts = || piece.iter().flatten().map(|&p| glam::Vec3::from(p));
         let centre = pts().sum::<glam::Vec3>() / pts().count().max(1) as f32;
@@ -78,17 +180,15 @@ pub fn physics(pieces: &[Vec<Triangle>]) -> String {
             out.push_str("phys\n");
             for &p in tri {
                 let n = (glam::Vec3::from(p) - centre).try_normalize().unwrap_or(glam::Vec3::Z);
-                out.push('0');
+                out.push_str(bone);
                 for c in p.into_iter().chain(n.to_array()) {
                     out.push(' ');
-                    push_f(&mut out, c);
+                    push_f(out, c);
                 }
                 out.push_str(" 0 0\n");
             }
         }
     }
-    out.push_str("end\n");
-    out
 }
 
 #[cfg(test)]
@@ -156,6 +256,52 @@ mod tests {
     #[test]
     fn idle_is_the_header_without_triangles() {
         assert_eq!(format!("{}triangles\n", idle()), HEADER);
+    }
+
+    fn arm() -> Skeleton {
+        use crate::skeleton::Bone;
+        use glam::{Quat, Vec3};
+        let upper = Affine3A::from_translation(Vec3::new(0.0, 0.0, 10.0));
+        let hand = upper * Affine3A::from_rotation_translation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::X * 5.0);
+        Skeleton {
+            bones: vec![
+                Bone { name: "arm".into(), parent: None, bind: upper },
+                Bone { name: "Valve\"Hand".into(), parent: Some(0), bind: hand },
+            ],
+        }
+    }
+
+    #[test]
+    fn writes_skinned_reference() {
+        let skel = arm();
+        let mut mesh = Mesh::default();
+        let m = mesh.material_slot("skin");
+        let links = Links::from_weights([(1, 0.25), (0, 0.75)]).unwrap().0;
+        let v = Vertex { pos: [1.0, 2.0, 3.0], normal: [0.0, 0.0, 1.0], uv: [0.5, 0.5], links };
+        mesh.push([v, Vertex { links: Links::single(1), ..v }, v], m, 0);
+        let smd = skinned_reference(&mesh, &skel);
+        assert!(smd.starts_with(
+            "version 1\nnodes\n0 \"arm\" -1\n1 \"Valve'Hand\" 0\nend\nskeleton\ntime 0\n\
+             0 0.000000 0.000000 10.000000 0.000000 0.000000 0.000000\n\
+             1 5.000000 0.000000 0.000000 0.000000 0.000000 1.570796\nend\ntriangles\nskin\n"
+        ), "{smd}");
+        assert!(smd.contains("\n0 1.000000 2.000000 3.000000 0.000000 0.000000 1.000000 0.500000 0.500000 2 0 0.750000 1 0.250000\n"));
+        assert!(smd.contains("\n1 1.000000 2.000000 3.000000 0.000000 0.000000 1.000000 0.500000 0.500000 1 1 1.000000\n"));
+        assert!(smd.ends_with("end\n"));
+    }
+
+    #[test]
+    fn writes_animation_frames() {
+        let skel = arm();
+        let raised = skel.bind_pose().iter().map(|t| Affine3A::from_translation(glam::Vec3::Z) * *t).collect();
+        let anim = Animation { name: "lift".into(), fps: 30.0, frames: vec![skel.bind_pose(), raised] };
+        let smd = animation(&skel, &anim);
+        assert!(smd.contains("time 0\n0 0.000000 0.000000 10.000000 "));
+        // Only the root moves; the hand stays put relative to it.
+        assert!(smd.contains("time 1\n0 0.000000 0.000000 11.000000 0.000000 0.000000 0.000000\n1 5.000000 0.000000 0.000000 "));
+        assert!(!smd.contains("triangles"));
+        assert!(smd.ends_with("end\n"));
+        assert_eq!(bind_pose(&skel), animation(&skel, &Animation { frames: vec![], ..anim }));
     }
 
     #[test]

@@ -430,10 +430,12 @@ pub fn convert(opts: &ConvertOptions, log: Logger) -> Result<ConvertOutput> {
             cdmaterials: &format!("{mat_rel}/"),
             reference_smds: &reference_smds,
             bodygroups: &qc_bodygroups,
-            physics_smd: &phys_smd,
-            sequence_smd: &idle_smd,
+            physics_smd: Some(&phys_smd),
+            sequences: &[qc::QcSequence { name: "idle", smd: &idle_smd, fps: None, looping: false, activity: None }],
             surfaceprop: &surfaceprop,
             concave_pieces,
+            static_prop: true,
+            bonemerge: &[],
         }),
     )?;
 
