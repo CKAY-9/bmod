@@ -139,6 +139,7 @@ mod tests {
                 pos,
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0; 2],
+                links: Default::default(),
             })],
             ..Default::default()
         });
@@ -159,7 +160,7 @@ mod tests {
 
     #[test]
     fn writes_reference_smd() {
-        let v = |x: f32| Vertex { pos: [x, 0.0, -0.0], normal: [0.0, 0.0, 1.0], uv: [0.5, 1.0] };
+        let v = |x: f32| Vertex { pos: [x, 0.0, -0.0], normal: [0.0, 0.0, 1.0], uv: [0.5, 1.0], links: Default::default() };
         let mut mesh = Mesh::default();
         let body = mesh.material_slot("Body");
         let money = mesh.material_slot("Money.001");

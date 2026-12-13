@@ -142,7 +142,7 @@ mod tests {
     use crate::mesh::Vertex;
 
     fn tri(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [Vertex; 3] {
-        [a, b, c].map(|pos| Vertex { pos, normal: [0.0, 0.0, 1.0], uv: [0.0; 2] })
+        [a, b, c].map(|pos| Vertex { pos, normal: [0.0, 0.0, 1.0], uv: [0.0; 2], links: Default::default() })
     }
 
     #[test]

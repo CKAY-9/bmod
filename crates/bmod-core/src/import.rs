@@ -109,6 +109,7 @@ fn load_gltf(path: &Path, log: Logger) -> Result<Mesh> {
                     pos: y_up_to_source(pos),
                     normal: y_up_to_source(n.try_normalize().unwrap_or(Vec3::Y)),
                     uv: [uv[0], 1.0 - uv[1]],
+                    links: Default::default(),
                 })
             };
             for tri in indices.as_chunks::<3>().0 {
@@ -172,6 +173,7 @@ fn load_obj(path: &Path, log: Logger) -> Result<Mesh> {
                 normal: y_up_to_source(n),
                 // OBJ UVs already have a bottom-left origin.
                 uv: if has_uvs { [m.texcoords[i * 2], m.texcoords[i * 2 + 1]] } else { [0.0, 0.0] },
+                links: Default::default(),
             }
         };
         for tri in indices.as_chunks::<3>().0 {

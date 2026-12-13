@@ -6,6 +6,75 @@ pub struct Vertex {
     pub normal: [f32; 3],
     /// UV with a bottom-left origin (Blender/OpenGL/SMD convention).
     pub uv: [f32; 2],
+    /// Bones that move the vertex; bone 0 alone in a static model.
+    pub links: Links,
+}
+
+/// Most bones that can move one vertex in Source.
+pub const MAX_LINKS: usize = 3;
+
+/// The bones a vertex follows and how strongly, as indices into
+/// [`crate::skeleton::Skeleton::bones`]. Weights add up to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Links {
+    pub bones: [u16; MAX_LINKS],
+    pub weights: [f32; MAX_LINKS],
+    /// How many of `bones`/`weights` are used: 1 to [`MAX_LINKS`].
+    pub count: u8,
+}
+
+impl Default for Links {
+    /// Bone 0 alone, as in a static model.
+    fn default() -> Self {
+        Self::single(0)
+    }
+}
+
+impl Links {
+    pub fn single(bone: u16) -> Self {
+        Self { bones: [bone, 0, 0], weights: [1.0, 0.0, 0.0], count: 1 }
+    }
+
+    /// Links from any number of `(bone, weight)` pairs. A bone listed twice
+    /// gets the sum of its weights; zero weights are dropped. Only the
+    /// [`MAX_LINKS`] heaviest bones are kept, renormalized to add up to 1.
+    /// Returns `None` if no weight is positive, and also whether bones were
+    /// dropped to fit the limit.
+    pub fn from_weights(pairs: impl IntoIterator<Item = (u16, f32)>) -> Option<(Self, bool)> {
+        let mut merged: Vec<(u16, f32)> = Vec::new();
+        for (bone, w) in pairs {
+            if !(w > 0.0 && w.is_finite()) {
+                continue;
+            }
+            match merged.iter_mut().find(|(b, _)| *b == bone) {
+                Some((_, sum)) => *sum += w,
+                None => merged.push((bone, w)),
+            }
+        }
+        // Heaviest first; ties keep the lower bone first so the result is deterministic.
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let dropped = merged.len() > MAX_LINKS;
+        merged.truncate(MAX_LINKS);
+        let total: f32 = merged.iter().map(|(_, w)| w).sum();
+        if merged.is_empty() || total <= 0.0 {
+            return None;
+        }
+        let mut links = Self { bones: [0; MAX_LINKS], weights: [0.0; MAX_LINKS], count: merged.len() as u8 };
+        for (i, (bone, w)) in merged.into_iter().enumerate() {
+            links.bones[i] = bone;
+            links.weights[i] = w / total;
+        }
+        Some((links, dropped))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u16, f32)> + '_ {
+        self.bones.iter().copied().zip(self.weights.iter().copied()).take(self.count as usize)
+    }
+
+    /// Whether this is bone 0 alone, as in every vertex of a static model.
+    pub fn is_default(&self) -> bool {
+        self.count == 1 && self.bones[0] == 0
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -283,7 +352,7 @@ mod tests {
 
     #[test]
     fn splits_evenly_grouped_by_material() {
-        let v = |x: f32| Vertex { pos: [x, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2] };
+        let v = |x: f32| Vertex { pos: [x, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2], links: Links::default() };
         let mut mesh = Mesh::default();
         let (a, b) = (mesh.material_slot("a"), mesh.material_slot("b"));
         for i in 0..10 {
@@ -297,6 +366,23 @@ mod tests {
         assert_eq!(pieces[0].materials, mesh.materials);
         assert_eq!(mesh.split(1).len(), 1);
         assert_eq!(mesh.split(50).len(), 10);
+    }
+
+    #[test]
+    fn links_keep_the_three_heaviest_bones() {
+        let (l, dropped) = Links::from_weights([(4, 0.1), (2, 0.4), (4, 0.1), (7, 0.0), (1, 0.3), (9, 0.1)]).unwrap();
+        assert!(dropped);
+        assert_eq!(l.count, 3);
+        assert_eq!(&l.bones, &[2, 1, 4]);
+        let sum: f32 = l.weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!((l.weights[0] - 0.4 / 0.9).abs() < 1e-6);
+
+        let (l, dropped) = Links::from_weights([(5, 2.0)]).unwrap();
+        assert!(!dropped);
+        assert_eq!(l, Links::single(5));
+        assert!(Links::from_weights([(1, 0.0), (2, f32::NAN)]).is_none());
+        assert!(Links::default().is_default() && !Links::single(3).is_default());
     }
 
     #[test]

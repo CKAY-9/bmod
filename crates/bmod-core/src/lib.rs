@@ -9,6 +9,7 @@ pub mod convert;
 pub mod import;
 pub mod mesh;
 pub mod qc;
+pub mod skeleton;
 pub mod smd;
 pub mod texcache;
 pub mod vmt;
